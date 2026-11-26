@@ -517,28 +517,42 @@
     <origin xyz="0.206 0 0.255"/>
   </joint>
 
-  <!-- UWB NOSE -->
-  <link name="uwb_nose_link"/>
-  <joint name="uwb_nose_joint" type="fixed">
+  <!-- UWB antenna origins, measured relative to base_link, in metres.
+       Frames provide position only; identity rotation is used here. -->
+
+  <link name="uwb_head_link"/>
+  <joint name="uwb_head_joint" type="fixed">
     <parent link="base_link"/>
-    <child link="uwb_nose_link"/>
-    <origin xyz="0.39 -0.05 0.59" rpy="0 0 ${-pi/2}"/>
+    <child link="uwb_head_link"/>
+    <origin xyz="0.390 -0.050 0.590" rpy="0 0 0"/>
   </joint>
 
-  <!-- UWB TAIL -->
-  <link name="uwb_tail_link"/>
-  <joint name="uwb_tail_joint" type="fixed">
+  <link name="uwb_fl_link"/>
+  <joint name="uwb_fl_joint" type="fixed">
     <parent link="base_link"/>
-    <child link="uwb_tail_link"/>
-    <origin xyz="-0.44 -0.12 0.07" rpy="0 0 ${pi}"/>
+    <child link="uwb_fl_link"/>
+    <origin xyz="0.130 0.115 0.440" rpy="0 0 0"/>
   </joint>
 
-  <!-- UWB SIDE -->
-  <link name="uwb_side_link"/>
-  <joint name="uwb_side_joint" type="fixed">
+  <link name="uwb_fr_link"/>
+  <joint name="uwb_fr_joint" type="fixed">
     <parent link="base_link"/>
-    <child link="uwb_side_link"/>
-    <origin xyz="-0.25 0.14 0.25" rpy="0 0 ${pi/2}"/>
+    <child link="uwb_fr_link"/>
+    <origin xyz="0.180 -0.120 0.360" rpy="0 0 0"/>
+  </joint>
+
+  <link name="uwb_rl_link"/>
+  <joint name="uwb_rl_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="uwb_rl_link"/>
+    <origin xyz="-0.290 0.085 0.400" rpy="0 0 0"/>
+  </joint>
+
+  <link name="uwb_rr_link"/>
+  <joint name="uwb_rr_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="uwb_rr_link"/>
+    <origin xyz="-0.455 -0.150 0.065" rpy="0 0 0"/>
   </joint>
 
   <!-- ******************** LEFT EAR ****************************** -->
