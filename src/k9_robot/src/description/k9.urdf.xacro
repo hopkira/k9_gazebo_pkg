@@ -514,7 +514,7 @@
   <joint name="3dcam_joint" type="fixed">
     <parent link="base_link"/>
     <child link="3dcam_link"/>
-    <origin xyz="0.206 0 0.255"/>
+    <origin xyz="0.206 0 0.255" rpy="0 -0.03491 0"/>
   </joint>
 
   <!-- UWB antenna origins, measured relative to base_link, in metres.
@@ -716,7 +716,7 @@
     parent_link="base_link"
     oak_link="oakd_link"
     xyz="0.26 0 0.255"
-    rpy="0 0 0"
+    rpy="-0.0077 -0.1470 0"
     gz_topic="/oak"
     frame_id="oak_rgb_camera_optical_frame"/>
 
