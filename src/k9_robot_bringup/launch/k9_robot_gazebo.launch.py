@@ -47,6 +47,7 @@ def launch_setup(context):
             )
         )
     )
+
     oak_floor_filter = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             str(
@@ -54,13 +55,22 @@ def launch_setup(context):
                     get_package_share_directory("k9_ros2_nav")
                 ) / "oak/oak_floor_filter.launch.py"
             )
-        )
+        ),
+        launch_arguments={'use_sim_time': 'true'}.items(),
     )
+
     spawn = Node(
-        package='ros_gz_sim', executable='create', output='screen',
-        arguments=['-name', 'k9_robot', '-string', simulation_sdf, '-z', '0.03'],
+        package='ros_gz_sim',
+        executable='create',
+        output='screen',
+        arguments=[
+            '-name', 'k9_robot',
+            '-string', simulation_sdf,
+            '-z', '0.03',
+        ],
         parameters=[{'use_sim_time': True}],
     )
+
 
     def spawner(names, ros_args=None):
         args = [*names, '--controller-manager', '/controller_manager',

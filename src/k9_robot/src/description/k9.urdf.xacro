@@ -401,7 +401,7 @@
         <mass value="1.0"/>
         <inertia
           ixx="${(3*wheel_radius*wheel_radius+wheel_width*wheel_width)/12}" ixy="0" ixz="0"
-          iyy="${wheel_radius*wheel_radius/2 + reflected_motor_inertia}" iyz="0"
+          iyy="${wheel_radius*wheel_radius/2}" iyz="0"
           izz="${(3*wheel_radius*wheel_radius+wheel_width*wheel_width)/12}"/>
       </inertial>
     </link>
