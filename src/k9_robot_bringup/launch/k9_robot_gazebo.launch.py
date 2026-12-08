@@ -31,7 +31,21 @@ def launch_setup(context):
         },
     ).toxml()
     simulation_sdf = generate_sdf(robot_description)
+
     world = LaunchConfiguration('world').perform(context)
+
+    # Accept either a full SDF path or a world name.
+    if not Path(world).is_file():
+        world_name = world if world.endswith('.sdf') else f'{world}.sdf'
+        candidate = bringup / 'worlds' / world_name
+
+        if not candidate.is_file():
+            raise FileNotFoundError(
+                f"Gazebo world '{world}' not found at {candidate}"
+            )
+
+        world = str(candidate)
+
     gui = LaunchConfiguration('gui').perform(context).lower() == 'true'
     gazebo = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(
@@ -102,10 +116,14 @@ def launch_setup(context):
         RegisterEventHandler(OnProcessExit(target_action=drive, on_exit=after_success([ears]))),
         RegisterEventHandler(OnProcessExit(target_action=ears, on_exit=after_success([]))),
     ]
+
     resource_paths = os.pathsep.join(filter(None, [
-        str(description.parent), str(bringup.parent),
+        str(bringup / 'models'),
+        str(description.parent),
+        str(bringup.parent),
         os.environ.get('GZ_SIM_RESOURCE_PATH', ''),
     ]))
+
     return [
         SetEnvironmentVariable('GZ_SIM_RESOURCE_PATH', resource_paths),
         *handlers,

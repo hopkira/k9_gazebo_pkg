@@ -17,5 +17,6 @@ install(
 )
 
 install(DIRECTORY ../../worlds/ DESTINATION share/${PROJECT_NAME}/worlds)
+install(DIRECTORY ../../models/ DESTINATION share/${PROJECT_NAME}/models)
 
 ament_package()
