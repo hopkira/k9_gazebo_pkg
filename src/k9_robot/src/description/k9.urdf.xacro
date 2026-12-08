@@ -718,7 +718,7 @@
     xyz="0.26 0 0.255"
     rpy="-0.0077 -0.1470 0"
     gz_topic="/oak"
-    frame_id="oak_rgb_camera_optical_frame"/>
+    frame_id="oakd_link"/>
 
   <!-- One controller manager owns wheel and ear command interfaces. -->
   <xacro:if value="$(arg sim)">

@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<sdf version="1.9">
+  <model name="tinker_environment">
+    <static>true</static>
+    <link name="walls">
+      <visual name="walls_visual">
+        <geometry>
+          <mesh>
+            <uri>model://tinker_environment/meshes/tinker.obj</uri>
+            <scale>0.1 0.1 0.1</scale>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.7 0.74 0.78 1</ambient>
+          <diffuse>0.7 0.74 0.78 1</diffuse>
+        </material>
+      </visual>
+      <collision name="walls_collision">
+        <geometry>
+          <mesh>
+            <uri>model://tinker_environment/meshes/tinker.obj</uri>
+            <scale>0.1 0.1 0.1</scale>
+          </mesh>
+        </geometry>
+      </collision>
+    </link>
+  </model>
+</sdf>
