@@ -1,0 +1,68 @@
+# Default doorway sweep for K9 Nav2 tuning.
+# Each tuning is deep-merged over k9_ros2_nav's committed configuration for one
+# simulation run, so the committed defaults are never modified by an experiment.
+name: doorway sweep
+
+scenario:
+  # Every list is swept as an axis; scalars stay fixed.
+  door_width: [0.70, 0.80, 0.90]
+  door_offset: [0.0]
+  approach_angle_deg: [0.0]
+  door_x: 2.0
+  corridor_width: 1.8
+  goal_depth: 1.4
+
+options:
+  sim_ready_timeout: 300
+  nav_ready_timeout: 300
+  sim_timeout: 120
+  wall_timeout: 600
+
+tuning:
+  - name: baseline
+    overrides: {}
+
+  - name: tight_costmap
+    overrides:
+      # Give the footprint more usable costmap space around door frames.
+      global_costmap.global_costmap.ros__parameters.footprint_padding: 0.0
+      local_costmap.local_costmap.ros__parameters.footprint_padding: 0.0
+      global_costmap.global_costmap.ros__parameters.inflation_layer.inflation_radius: 0.26
+      local_costmap.local_costmap.ros__parameters.inflation_layer.inflation_radius: 0.10
+      global_costmap.global_costmap.ros__parameters.inflation_layer.cost_scaling_factor: 4.0
+      local_costmap.local_costmap.ros__parameters.inflation_layer.cost_scaling_factor: 4.0
+
+  - name: slow_short_lookahead
+    overrides:
+      # Slower approach and tighter pure-pursuit tracking through the opening.
+      controller_server.ros__parameters.FollowPath.desired_linear_vel: 0.07
+      controller_server.ros__parameters.FollowPath.lookahead_dist: 0.30
+      controller_server.ros__parameters.FollowPath.min_lookahead_dist: 0.22
+      controller_server.ros__parameters.FollowPath.max_lookahead_dist: 0.45
+      controller_server.ros__parameters.FollowPath.rotate_to_heading_angular_vel: 0.25
+      controller_server.ros__parameters.FollowPath.max_angular_accel: 0.35
+      controller_server.ros__parameters.FollowPath.min_approach_linear_velocity: 0.02
+      velocity_smoother.ros__parameters.max_velocity: [0.08, 0.0, 0.20]
+      velocity_smoother.ros__parameters.min_velocity: [-0.08, 0.0, -0.20]
+      velocity_smoother.ros__parameters.max_accel: [0.15, 0.0, 0.30]
+      velocity_smoother.ros__parameters.max_decel: [-0.20, 0.0, -0.30]
+
+  - name: slow_short_tight_costmap
+    overrides:
+      global_costmap.global_costmap.ros__parameters.footprint_padding: 0.0
+      local_costmap.local_costmap.ros__parameters.footprint_padding: 0.0
+      global_costmap.global_costmap.ros__parameters.inflation_layer.inflation_radius: 0.26
+      local_costmap.local_costmap.ros__parameters.inflation_layer.inflation_radius: 0.10
+      global_costmap.global_costmap.ros__parameters.inflation_layer.cost_scaling_factor: 4.0
+      local_costmap.local_costmap.ros__parameters.inflation_layer.cost_scaling_factor: 4.0
+      controller_server.ros__parameters.FollowPath.desired_linear_vel: 0.07
+      controller_server.ros__parameters.FollowPath.lookahead_dist: 0.30
+      controller_server.ros__parameters.FollowPath.min_lookahead_dist: 0.22
+      controller_server.ros__parameters.FollowPath.max_lookahead_dist: 0.45
+      controller_server.ros__parameters.FollowPath.rotate_to_heading_angular_vel: 0.25
+      controller_server.ros__parameters.FollowPath.max_angular_accel: 0.35
+      controller_server.ros__parameters.FollowPath.min_approach_linear_velocity: 0.02
+      velocity_smoother.ros__parameters.max_velocity: [0.08, 0.0, 0.20]
+      velocity_smoother.ros__parameters.min_velocity: [-0.08, 0.0, -0.20]
+      velocity_smoother.ros__parameters.max_accel: [0.15, 0.0, 0.30]
+      velocity_smoother.ros__parameters.max_decel: [-0.20, 0.0, -0.30]

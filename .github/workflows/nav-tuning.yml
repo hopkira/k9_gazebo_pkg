@@ -1,0 +1,105 @@
+name: Nav2 doorway tuning sweep
+
+on:
+  workflow_dispatch:
+    inputs:
+      ros_distro:
+        description: 'ROS distro image to run (lyrical recommended; jazzy also supported)'
+        type: choice
+        options: [lyrical, jazzy]
+        default: lyrical
+      spec_path:
+        description: 'Sweep spec path relative to src/k9_gazebo_pkg (empty = default config/sweep_doorway.yaml)'
+        required: false
+        default: ''
+      max_runs:
+        description: 'Maximum evaluations to launch (empty = full sweep)'
+        required: false
+        default: ''
+      k9_driver_ref:
+        description: 'k9_driver_pkg git ref (default: main)'
+        required: false
+        default: main
+      k9_ros2_nav_ref:
+        description: 'k9_ros2_nav git ref (default: main; needs params_file overlay support)'
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nav-tuning-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  doorway-sweep:
+    name: Doorway sweep on ROS 2 ${{ inputs.ros_distro }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out k9_gazebo_pkg
+        uses: actions/checkout@v4
+        with:
+          path: src/k9_gazebo_pkg
+
+      - name: Clone sibling repos needed by simulation and Nav2
+        run: |
+          set -euo pipefail
+          git clone --depth 1 \
+            --branch "${{ inputs.k9_driver_ref || 'main' }}" \
+            https://github.com/hopkira/k9_driver_pkg.git src/k9_driver_pkg
+          git clone --depth 1 \
+            --branch "${{ inputs.k9_ros2_nav_ref || 'main' }}" \
+            https://github.com/hopkira/k9_ros2_nav.git src/k9_ros2_nav
+          ls -la src
+
+      - name: Build tuning image (${{ inputs.ros_distro }})
+        run: |
+          set -euo pipefail
+          docker build \
+            --file src/k9_gazebo_pkg/docker/Dockerfile \
+            --build-arg ROS_DISTRO=${{ inputs.ros_distro }} \
+            --tag "k9-sim:${{ inputs.ros_distro }}" \
+            .
+
+      - name: Run doorway parameter sweep
+        env:
+          ROS_DISTRO_INPUT: ${{ inputs.ros_distro }}
+          SPEC_INPUT: ${{ inputs.spec_path }}
+          MAX_RUNS_INPUT: ${{ inputs.max_runs }}
+        run: |
+          set -euo pipefail
+          mkdir -p nav_out
+          nav_spec=""
+          if [ -n "${SPEC_INPUT}" ]; then
+            nav_spec="/ws/src/k9_gazebo_pkg/${SPEC_INPUT}"
+          fi
+          command_args=()
+          if [ -n "${MAX_RUNS_INPUT}" ]; then
+            command_args+=(--max-runs "${MAX_RUNS_INPUT}")
+          fi
+          docker run --rm \
+            --entrypoint /ws/src/k9_gazebo_pkg/docker/run_nav_tuning.sh \
+            -v "$PWD/nav_out:/out" \
+            -e NAV_OUT_DIR=/out \
+            -e "NAV_SPEC=${nav_spec}" \
+            "k9-sim:${ROS_DISTRO_INPUT}" \
+            "${command_args[@]}"
+
+      - name: Publish summary
+        if: always()
+        run: |
+          if [ -f nav_out/summary.md ]; then
+            cat nav_out/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No summary.md produced; inspect the job log and artifacts." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload sweep results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nav-tuning-${{ inputs.ros_distro }}
+          path: nav_out
+          if-no-files-found: warn

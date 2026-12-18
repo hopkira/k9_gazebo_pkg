@@ -1,0 +1,73 @@
+name: Simulation distro matrix
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'docker/**'
+      - 'tests/**'
+      - '.github/workflows/sim-distro-matrix.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'docker/**'
+      - 'tests/**'
+      - '.github/workflows/sim-distro-matrix.yml'
+  workflow_dispatch:
+    inputs:
+      k9_driver_ref:
+        description: 'k9_driver_pkg git ref (default: main)'
+        required: false
+        default: main
+      k9_ros2_nav_ref:
+        description: 'k9_ros2_nav git ref (default: main)'
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sim-distro-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sim-distro:
+    name: Gazebo sim on ROS 2 ${{ matrix.ros_distro }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both distros are built from the same Dockerfile and sources.
+        # Jazzy resolves to Gazebo Harmonic, Lyrical to Gazebo Jetty.
+        ros_distro: [jazzy, lyrical]
+    steps:
+      - name: Check out k9_gazebo_pkg
+        uses: actions/checkout@v4
+        with:
+          path: src/k9_gazebo_pkg
+
+      - name: Clone sibling repos needed by the simulation
+        run: |
+          set -euo pipefail
+          git clone --depth 1 \
+            --branch "${{ github.event.inputs.k9_driver_ref || 'main' }}" \
+            https://github.com/hopkira/k9_driver_pkg.git src/k9_driver_pkg
+          git clone --depth 1 \
+            --branch "${{ github.event.inputs.k9_ros2_nav_ref || 'main' }}" \
+            https://github.com/hopkira/k9_ros2_nav.git src/k9_ros2_nav
+          ls -la src
+
+      - name: Build simulation image (${{ matrix.ros_distro }})
+        run: |
+          set -euo pipefail
+          docker build \
+            --file src/k9_gazebo_pkg/docker/Dockerfile \
+            --build-arg ROS_DISTRO=${{ matrix.ros_distro }} \
+            --tag "k9-sim:${{ matrix.ros_distro }}" \
+            .
+
+      - name: Run headless simulation smoke test
+        run: docker run --rm "k9-sim:${{ matrix.ros_distro }}"
