@@ -1,4 +1,4 @@
-"""Convert K9 URDF to SDF and enable its native passive spherical caster."""
+"""Convert K9 URDF to SDF with passive caster and centred tyre contacts."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -46,4 +46,29 @@ def generate_sdf(urdf_text):
         )
     if result.returncode != 0:
         raise RuntimeError('Gazebo URDF conversion failed: ' + result.stderr.strip())
-    return add_spherical_caster(result.stdout)
+    return centre_drive_tyre_contacts(add_spherical_caster(result.stdout))
+
+
+def centre_drive_tyre_contacts(sdf_text):
+    """Use a 1 mm central rolling contact as a simulation tyre approximation.
+
+    A flat cylinder can contact the floor along a tread edge, biasing the
+    effective track during a differential turn. Narrowing the collision tread
+    limits this bias. Collision poses retain the cylinder's local Z axle.
+    Visuals, wheel centres, masses and inertias are preserved.
+    """
+    root = ET.fromstring(sdf_text)
+    for name in ('drivewhl_l_link', 'drivewhl_r_link'):
+        geometry = root.find(f"model/link[@name='{name}']/collision/geometry")
+        if geometry is None:
+            raise ValueError('Missing drive-wheel collision: ' + name)
+        cylinder = geometry.find('cylinder')
+        if cylinder is None:
+            raise ValueError('Expected cylindrical drive-wheel collision: ' + name)
+        radius = float(cylinder.findtext('radius'))
+        width = float(cylinder.findtext('length'))
+        if radius <= 0 or width < 0.001:
+            raise ValueError('Drive-wheel dimensions must be positive')
+        cylinder.find('length').text = '0.001'
+    ET.indent(root, space='  ')
+    return ET.tostring(root, encoding='unicode')

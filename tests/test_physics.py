@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 
 from test_model_contract import ROOT, expand
 sys.path.insert(0, str(ROOT / 'src/k9_robot_bringup'))
-from k9_robot_bringup.model import add_spherical_caster, generate_sdf
+from k9_robot_bringup.model import add_spherical_caster, generate_sdf, centre_drive_tyre_contacts
 
 
 def diagonal(model, name):
@@ -109,6 +109,31 @@ class PhysicsContract(unittest.TestCase):
         total = sum(float(m.text) for m in sdf.findall('model/link/inertial/mass'))
         self.assertAlmostEqual(total, 29.87)
         self.assertEqual(len(sdf.findall("model/link[@name='base_footprint']/collision")), 4)
+        for name in ('drivewhl_l_link', 'drivewhl_r_link'):
+            cylinder = sdf.find(f"model/link[@name='{name}']/collision/geometry/cylinder")
+            self.assertEqual(float(cylinder.findtext('radius')), 0.0694)
+            self.assertEqual(float(cylinder.findtext('length')), 0.001)
+
+    def test_centred_contacts_preserve_other_properties(self):
+        link = '''<link name="{name}"><inertial><mass>1</mass></inertial>
+          <visual name="tyre"><geometry><cylinder><radius>0.0694</radius>
+          <length>0.025</length></cylinder></geometry></visual>
+          <collision name="tyre"><pose>0 0 0 1.570796 0 0</pose><geometry>
+          <cylinder><radius>0.0694</radius><length>0.025</length></cylinder>
+          </geometry><surface><friction><ode><mu>1.1</mu></ode></friction></surface>
+          </collision></link>'''
+        fixture = '<sdf><model name="k9_robot">' + ''.join(
+            link.format(name=n) for n in ('drivewhl_l_link', 'drivewhl_r_link')) + '</model></sdf>'
+        converted = centre_drive_tyre_contacts(fixture)
+        result = ET.fromstring(converted)
+        expected = ET.fromstring(fixture)
+        for before in expected.findall('model/link'):
+            before.find('collision/geometry/cylinder/length').text = '0.001'
+        ET.indent(expected, space='  ')
+        self.assertEqual(ET.tostring(result), ET.tostring(expected))
+        self.assertEqual(centre_drive_tyre_contacts(converted), converted)
+        with self.assertRaisesRegex(ValueError, 'Missing'):
+            centre_drive_tyre_contacts('<sdf><model/></sdf>')
 
 
 if __name__ == '__main__':

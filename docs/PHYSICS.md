@@ -36,6 +36,25 @@ robot-relative costmap. The adaptive floor filter does not correct mounting TF.
 
 ## Collision geometry
 
+### Drive tyre contact (simulation)
+
+The shared SDF exporter uses a **1 mm centred cylindrical contact** on each
+drive wheel. The URDF visuals and inertias retain the physical 25 mm wheel
+width; wheel radius (69.4 mm), centre spacing (202.2 mm), friction and controller
+calibration are unchanged. This is a rolling-contact approximation, not a
+measurement of the tyre's full width or a calibrated tyre-deformation model.
+The narrower collision surface is intended for flat-floor navigation; tyre-side
+contacts and uneven terrain require separate validation.
+
+In Lyrical simulation, a 25 mm flat cylinder produced about 39.6 degrees of
+wheel-odometry heading error over an observation revolution. Diagnostic
+2 mm and 0.2 mm contacts reduced that to about 3.4 and 0.3 degrees respectively.
+The selected 1 mm default is a provisional compromise and must be evaluated
+directly; those diagnostic results are not measurements of the 1 mm model.
+Use this exported model for subsequent regressions, with Gazebo ground-truth
+pose checks independent of wheel odometry. The exporter uses standard cylinder
+geometry for both Jazzy/Harmonic and Lyrical/Jetty.
+
 ![Collision boxes overlaid on the STL](collision_profile.png)
 
 Two boxes replace the old full-height box. Positions below are measured from
