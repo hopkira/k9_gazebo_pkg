@@ -16,7 +16,8 @@ also works on ROS 2 Jazzy (Gazebo Harmonic).
 | `tools/nav_overlay.py` | Dotted-key YAML overlay merging helpers. |
 | `tools/nav_eval.py` | Starts the headless simulation, waits for clock/odom, starts `k9_ros2_nav` with the overlay, sends one `NavigateToPose` goal, records metrics to `result.json`, and shuts both launches down. |
 | `tools/nav_sweep.py` | Runs a grid of scenario axes × parameter tunings, one isolated process per run, and writes `summary.md`, `summary.json` and `summary.csv`. |
-| `config/sweep_doorway.yaml` | Default sweep: door widths `0.70/0.80/0.90 m` × four tunings (baseline, tighter costmap, slower/short lookahead, combined). |
+| `config/sweep_doorway.yaml` | Default sweep: door widths `0.70/0.80/0.90 m` × four tunings (recommended, compact costmap, slower/shorter lookahead, compact+slow). |
+| `config/sim_scan_overlay.yaml` | Base overlay applied to every tuning: ignores LD06 returns below `0.35 m` so simulated/real head and control-panel self-returns do not poison the costmaps. |
 | `launch/sim_nav.launch.py` | Manual/interactive bring-up of the simulation plus Nav2 with an optional overlay. |
 
 ## Metrics (per run, `result.json` / `summary.csv`)
@@ -30,7 +31,14 @@ also works on ROS 2 Jazzy (Gazebo Harmonic).
   the configured K9 footprint (`0.525 × 0.245` half-extents) and any wall box;
   negative means overlap. `collision` is set below `-0.01 m`.
 - `plan_min_clearance_m`: minimum clearance of the planned `/plan` points.
+- `plan_footprint_min_clearance_m`: clearance using the oriented footprint
+  along every plan pose. `plans` stores a per-plan summary (start/end, length,
+  extent and footprint clearance).
 - `trajectory`: sampled `[sim_t, x, y, yaw, clearance]`.
+- `pre_spin`: optional `--pre-spin-deg` rotation uses the Logo `profile_speed` acceleration/braking profile and fresh wheel odometry, then verifies the measured stop before navigation starts.
+- `scan_forward_min_range_m` / `scan_forward_close_max`: diagnostics for
+  near-field LD06 self-returns in the forward sector. The default sweep's
+  `sim_scan_overlay.yaml` ignores those returns below `0.35 m`.
 
 ## Scenario geometry
 
@@ -85,10 +93,16 @@ Gazebo.
 
 ```bash
 ros2 launch k9_nav_tuning sim_nav.launch.py \
-  world:=/tmp/doorway.sdf overlay:=/tmp/overlay.yaml gui:=true
+  world:=/tmp/doorway.sdf \
+  overlay:=install/k9_nav_tuning/share/k9_nav_tuning/config/sim_scan_overlay.yaml \
+  gui:=true
 ```
 
-`gui` defaults to `false` so it also works headless under `xvfb-run`.
+`gui` defaults to `false` so it also works headless under `xvfb-run`. The
+simulated LD06 sees the robot's own head at ~0.27 m; `sim_scan_overlay.yaml`
+sets `obstacle_layer.scan.obstacle_min_range: 0.35` in both costmaps so those
+near-field self-returns (and the larger real head/control-panel shadow) do not
+become phantom obstacles.
 
 ## Writing a sweep spec
 
@@ -122,7 +136,8 @@ so interrupted sweeps resume cheaply.
 
 - All runs force `ROS_DOMAIN_ID=19`, never the real robot's domain 9.
 - Each run receives a unique `GZ_PARTITION` and shuts down both launch process
-  groups on exit, cancel, timeout or error.
+  groups on exit, cancel, timeout or error. Run sweeps serially: concurrent
+  containers on the same DDS domain can discover each other's Nav2 nodes.
 - No committed navigation defaults are modified; overlays exist only in the
   run directory.
 - Navigation changes remain validated in simulation before real-robot use.

@@ -97,7 +97,11 @@ class ModelContract(unittest.TestCase):
             joint = model.find(f'joint[@name="{joint_name}"]')
             wheel_y.append(float(joint.find('origin').attrib['xyz'].split()[1]))
             link = model.find(f'link[@name="{joint.find("child").attrib["link"]}"]')
-            self.assertAlmostEqual(float(link.find('collision/geometry/cylinder').attrib['radius']), drive['wheel_radius'])
+            radius = float(link.find('collision/geometry/cylinder').attrib['radius'])
+            # Simulation odometry uses the calibrated rolling radius, just as
+            # the hardware controller does; the collision geometry stays at CAD size.
+            self.assertAlmostEqual(radius, 0.0694)
+            self.assertAlmostEqual(radius, drive['wheel_radius'], delta=0.0005)
         self.assertAlmostEqual(wheel_y[0] - wheel_y[1], drive['wheel_separation'])
         for name in config['ears_position_controller']['ros__parameters']['joints']:
             self.assertEqual(controls[name].find('command_interface').attrib['name'], 'position')

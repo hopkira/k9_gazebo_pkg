@@ -21,7 +21,11 @@ diff_drive_controller:
     right_wheel_names: [drivewhl_r_joint]
 
     wheel_separation: 0.2022
-    wheel_radius: 0.0694
+    # Calibrated rolling radius for the 1 mm centred tyre contact. CAD keeps
+    # the 0.0694 m geometry, but simulation contact reduces the effective
+    # rolling radius. With the geometric value, a 359 deg measured turn moved
+    # the Gazebo body only 357.4 deg; this calibration removes that bias.
+    wheel_radius: 0.069085
 
     wheel_separation_multiplier: 1.0
     left_wheel_radius_multiplier: 1.0
@@ -46,15 +50,22 @@ diff_drive_controller:
     twist_covariance_diagonal:
       [0.001, 0.001, 0.001, 0.001, 0.001, 0.01]
 
-    linear.x.max_velocity: 1.4
-    linear.x.min_velocity: -1.4
-    linear.x.max_acceleration: 0.28
-    linear.x.max_deceleration: -0.28
+    # Match the RoboClaw motor-controller envelopes in k9_driver_pkg.
+    # The simulator must accelerate and brake like the real drive, not apply
+    # separate, much gentler defaults that turn commanded stops into coasts.
+    linear.x.max_velocity: 1.398918
+    linear.x.min_velocity: -1.398918
+    linear.x.max_acceleration: 0.278912
+    linear.x.max_deceleration: -4.0
+    linear.x.max_acceleration_reverse: -0.278912
+    linear.x.max_deceleration_reverse: 4.0
 
-    angular.z.max_velocity: 0.63
-    angular.z.min_velocity: -0.63
-    angular.z.max_acceleration: 0.21
-    angular.z.max_deceleration: -0.21
+    angular.z.max_velocity: 1.3836973294
+    angular.z.min_velocity: -1.3836973294
+    angular.z.max_acceleration: 2.7587734916
+    angular.z.max_deceleration: -5.5175469832
+    angular.z.max_acceleration_reverse: -2.7587734916
+    angular.z.max_deceleration_reverse: 5.5175469832
 
 
 joint_state_broadcaster:

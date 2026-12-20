@@ -30,6 +30,7 @@ from geometry_msgs.msg import TwistStamped
 from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import Odometry, Path as RosPath
+from sensor_msgs.msg import LaserScan
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.parameter import Parameter
@@ -94,6 +95,10 @@ class EvalNode(Node):
         self.odom_count = 0
         self.plan = None
         self.plan_count = 0
+        self.scan_count = 0
+        self.scan_forward_min = math.inf
+        self.scan_forward_close_max = 0
+        self.scan_forward_ranges = []
         self._subs = [
             self.create_subscription(
                 Clock, '/clock', self._on_clock, qos_profile_sensor_data),
@@ -101,6 +106,8 @@ class EvalNode(Node):
                 Odometry, '/odom', self._on_odom, qos_profile_sensor_data),
             self.create_subscription(
                 RosPath, '/plan', self._on_plan, qos_profile_sensor_data),
+            self.create_subscription(
+                LaserScan, '/scan', self._on_scan, qos_profile_sensor_data),
         ]
 
     def _on_clock(self, msg):
@@ -114,6 +121,25 @@ class EvalNode(Node):
     def _on_plan(self, msg):
         self.plan = msg
         self.plan_count += 1
+
+    def _on_scan(self, msg):
+        self.scan_count += 1
+        close = 0
+        forward = []
+        for i, r in enumerate(msg.ranges):
+            angle = msg.angle_min + i * msg.angle_increment
+            if abs(angle) > 0.6 or not math.isfinite(r):
+                continue
+            if r < self.scan_forward_min:
+                self.scan_forward_min = r
+            if r < 0.45:
+                close += 1
+            if len(forward) < 6 and abs(angle) < 0.15:
+                forward.append([round(math.degrees(angle), 1), round(r, 3)])
+        if close > self.scan_forward_close_max:
+            self.scan_forward_close_max = close
+        if forward:
+            self.scan_forward_ranges = forward
 
     def sim_time(self):
         if self.clock_msg is None:
@@ -203,6 +229,78 @@ def quaternion_to_yaw(q):
 
 def angle_diff(a, b):
     return math.atan2(math.sin(a - b), math.cos(a - b))
+
+
+def pre_spin(node, degrees, proc=None, rate=1.30, timeout=90.0):
+    """Use Logo's signed braking profile and verify the stop on fresh odometry.
+
+    The target stays just below the drive controller angular limit (1.3837
+    rad/s); profile_speed handles acceleration and braking smoothly.
+    """
+    from k9_move_test import profile_speed
+
+    target = math.radians(degrees)
+    tolerance = math.radians(1)
+    if not math.isfinite(target) or not math.isfinite(rate) or rate <= 0:
+        raise ValueError('Invalid pre-spin target or speed')
+    pub = node.create_publisher(TwistStamped, '/cmd_vel_nav', 10)
+    def command(speed):
+        msg = TwistStamped()
+        msg.header.stamp = node.get_clock().now().to_msg()
+        msg.twist.angular.z = speed
+        pub.publish(msg)
+
+    deadline = time.monotonic() + timeout
+    start_sim = node.sim_time()
+    last_yaw = None
+    sample = node.odom_count
+    last_update = time.monotonic()
+    settled_since = None
+    turned = 0.0
+    try:
+        while time.monotonic() < deadline:
+            if proc is not None and proc.poll() is not None:
+                raise Aborted('pre_spin_failed', 'Navigation exited during pre-spin')
+            rclpy.spin_once(node, timeout_sec=0.02)
+            if node.odom_count == sample:
+                if time.monotonic() - last_update > 1.0:
+                    raise Aborted('pre_spin_failed', 'No fresh wheel odometry')
+                continue
+            sample = node.odom_count
+            last_update = time.monotonic()
+            odom = node.odom
+            yaw = quaternion_to_yaw(odom.pose.pose.orientation)
+            velocity = odom.twist.twist
+            if not all(math.isfinite(v) for v in (yaw, velocity.angular.z, velocity.linear.x)):
+                raise Aborted('pre_spin_failed', 'Non-finite wheel odometry')
+            if last_yaw is not None:
+                turned += angle_diff(yaw, last_yaw)
+            last_yaw = yaw
+            error = target - turned
+            command(profile_speed(error, velocity.angular.z, rate, brake_accel=1.2,
+                                  gain=2.0, min_speed=min(rate, 0.02),
+                                  tolerance=tolerance, reversal_threshold=0.015))
+            if (abs(error) <= tolerance and abs(velocity.angular.z) <= 0.015
+                    and abs(velocity.linear.x) <= 0.005):
+                stamp = odom.header.stamp.sec + odom.header.stamp.nanosec * 1e-9
+                if settled_since is None:
+                    settled_since = stamp
+                if stamp - settled_since >= 0.5:
+                    break
+            else:
+                settled_since = None
+        else:
+            raise Aborted('pre_spin_failed', f'Pre-spin timed out at {math.degrees(turned):.1f} deg')
+    finally:
+        command(0.0)
+        node.destroy_publisher(pub)
+    end_sim = node.sim_time()
+    return {
+        'target_deg': degrees,
+        'deg_turned': math.degrees(turned),
+        'sim_s': (end_sim - start_sim)
+        if end_sim is not None and start_sim is not None else None,
+    }
 
 
 def evaluation_env():
@@ -403,6 +501,11 @@ def run_evaluation(args):
                           proc=nav_proc):
             raise Aborted('nav_failed', 'navigate_to_pose action server missing')
 
+        if args.pre_spin_deg:
+            prespin = pre_spin(node, args.pre_spin_deg, proc=nav_proc)
+            result['pre_spin'] = prespin
+            result['pre_spin_deg_turned'] = round(prespin['deg_turned'], 1)
+
         goal_pose = meta['goal']
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = 'odom'
@@ -438,6 +541,10 @@ def run_evaluation(args):
         collision_time = None
         plan_clearance = math.inf
         plan_clearance_box = None
+        plan_footprint_clearance = math.inf
+        plan_footprint_box = None
+        last_plan = None
+        plans = []
         processed_odom = -1
         processed_plan = -1
         trajectory = []
@@ -498,6 +605,58 @@ def run_evaluation(args):
                     clearance, box_name = path_min_clearance(points, boxes)
                     if clearance < plan_clearance:
                         plan_clearance, plan_clearance_box = clearance, box_name
+                poses = []
+                this_fp_clearance = math.inf
+                this_fp_box = None
+                path_length = 0.0
+                prev_xy = None
+                for p in node.plan.poses:
+                    pyaw = quaternion_to_yaw(p.pose.orientation)
+                    xy = (p.pose.position.x, p.pose.position.y)
+                    if prev_xy is not None:
+                        path_length += math.hypot(
+                            xy[0] - prev_xy[0], xy[1] - prev_xy[1])
+                    prev_xy = xy
+                    poses.append([
+                        round(p.pose.position.x, 4),
+                        round(p.pose.position.y, 4),
+                        round(pyaw, 4),
+                    ])
+                    poly = footprint_polygon(
+                        p.pose.position.x, p.pose.position.y, pyaw,
+                        half_length, half_width,
+                    )
+                    fp_clearance, fp_box = min_box_clearance(poly, boxes)
+                    if fp_clearance < this_fp_clearance:
+                        this_fp_clearance, this_fp_box = fp_clearance, fp_box
+                    if fp_clearance < plan_footprint_clearance:
+                        plan_footprint_clearance = fp_clearance
+                        plan_footprint_box = fp_box
+                plans.append({
+                    'stamp_sim_s': node.plan.header.stamp.sec
+                    + node.plan.header.stamp.nanosec * 1e-9,
+                    'poses': len(poses),
+                    'start': poses[0] if poses else None,
+                    'end': poses[-1] if poses else None,
+                    'path_length_m': round(path_length, 3),
+                    'min_x': round(min(x for x, _, _ in poses), 3)
+                    if poses else None,
+                    'max_x': round(max(x for x, _, _ in poses), 3)
+                    if poses else None,
+                    'min_y': round(min(y for _, y, _ in poses), 3)
+                    if poses else None,
+                    'max_y': round(max(y for _, y, _ in poses), 3)
+                    if poses else None,
+                    'footprint_clearance_m': round(this_fp_clearance, 4)
+                    if math.isfinite(this_fp_clearance) else None,
+                    'footprint_clearance_box': this_fp_box,
+                })
+                last_plan = {
+                    'stamp_sim_s': node.plan.header.stamp.sec
+                    + node.plan.header.stamp.nanosec * 1e-9,
+                    'frame_id': node.plan.header.frame_id,
+                    'poses': poses,
+                }
 
             if sim_now is not None and sim_now - start_sim > args.sim_timeout:
                 timeout_outcome = 'timeout'
@@ -565,10 +724,24 @@ def run_evaluation(args):
             if math.isfinite(plan_clearance) else None
         )
         result['plan_min_clearance_box'] = plan_clearance_box
+        result['plan_footprint_min_clearance_m'] = (
+            round(plan_footprint_clearance, 4)
+            if math.isfinite(plan_footprint_clearance) else None
+        )
+        result['plan_footprint_min_clearance_box'] = plan_footprint_box
+        result['plan_last'] = last_plan
+        result['plans'] = plans
         result['trajectory'] = trajectory
         result['odom_messages'] = node.odom_count
         result['clock_messages'] = node.clock_count
         result['plan_messages'] = node.plan_count
+        result['scan_messages'] = node.scan_count
+        result['scan_forward_min_range_m'] = (
+            round(node.scan_forward_min, 4)
+            if math.isfinite(node.scan_forward_min) else None
+        )
+        result['scan_forward_close_max'] = node.scan_forward_close_max
+        result['scan_forward_ranges_sample'] = node.scan_forward_ranges
 
         completed_ok = status == GoalStatus.STATUS_SUCCEEDED
         success = (
@@ -664,6 +837,8 @@ def main(argv=None):
                         help='Simulation seconds allowed after goal acceptance')
     parser.add_argument('--wall-timeout', type=float, default=420.0,
                         help='Wall seconds allowed after goal acceptance')
+    parser.add_argument('--pre-spin-deg', type=float, default=0.0,
+                        help='Degrees to rotate in place before sending the goal')
     parser.add_argument('--success-tolerance', type=float, default=0.35,
                         help='Maximum final XY error (m) counted as success')
     parser.add_argument('--fail-on-unsuccessful', action='store_true',

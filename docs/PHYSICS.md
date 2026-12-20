@@ -172,11 +172,18 @@ stall torque. Do not copy the firmware PID gains directly into a torque PI loop:
 the controller's units and internal scaling differ.
 
 The current generic Gazebo velocity interface remains in use. It directly sets
-joint velocity and is not a calibrated scooter motor model. The simulation YAML
-also still has its earlier 0.28 m/s² symmetric ramp and 0.63 rad/s angular cap;
-matching the hardware's full behaviour is a separate implementation step.
-The tiny radius difference (0.0694 m geometry versus 0.0693597242 m calibrated
-rolling radius, about 0.058%) should be reconciled when doing that calibration.
+joint velocity and is not a load-sensitive scooter motor model. The simulation
+YAML now mirrors the RoboClaw velocity, acceleration and braking envelopes from
+`k9_driver_pkg`, so commanded stops no longer become long coasts. The encoder
+quantization and wheel-level curvature scaling from that driver are not yet
+implemented in the generic interface.
+
+For the 1 mm centred tyre contact, the simulation diff-drive controller uses a
+calibrated rolling radius of 0.069085 m against the 0.0694 m CAD geometry.
+Before calibration, a 359 deg odometry turn moved the Gazebo body only 357.4
+deg. In the basic Logo simulation checks after calibration, forward 1 m and
+reverse 0.5 m were within 7 mm of their targets, and 180 deg turns were within
+1.06 deg; Gazebo and odometry agreed within 4.5 mm and 0.03 deg.
 
 References:
 

@@ -1,0 +1,25 @@
+# LD06 self-return handling for doorway tuning.
+#
+# The simulated LD06 (and the real back-panel LD06) sees the robot's own head
+# and control panel at near range. The simulated head produces ~35 returns per
+# scan at 0.265-0.28 m; leaving them in the costmap puts an inflated obstacle
+# inside the robot footprint and makes the lattice planner abandon the doorway.
+#
+# Ignore LD06 returns closer than 0.35 m in both costmaps. This is still inside
+# the K9 footprint ahead of the sensor and keeps the ear ToF sensors unchanged
+# for near-field coverage. In reality the head/control-panel shadow is larger
+# than the head alone, so keep this near-field guard or use an explicit angular
+# mask if the physical mounting changes.
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      obstacle_layer:
+        scan:
+          obstacle_min_range: 0.35
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      obstacle_layer:
+        scan:
+          obstacle_min_range: 0.35

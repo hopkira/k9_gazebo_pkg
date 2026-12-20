@@ -28,6 +28,7 @@ from nav_overlay import (  # noqa: E402
     build_overlay,
     build_overlay_from_mapping,
     deep_merge,
+    load_yaml,
 )
 from nav_sweep import build_runs  # noqa: E402
 
@@ -181,6 +182,28 @@ class SweepTest(unittest.TestCase):
         runs = build_runs({'scenario': {'door_width': 0.8}}, Path('.'))
         self.assertEqual(len(runs), 1)
         self.assertEqual(runs[0]['axes']['door_width'], 0.8)
+
+    def test_default_sweep_ignores_ld06_self_returns_and_keeps_safe_inflation(self):
+        config_dir = HERE.parent / 'config'
+        spec = load_yaml(config_dir / 'sweep_doorway.yaml')
+        self.assertEqual(spec['base_overlay'], 'sim_scan_overlay.yaml')
+        runs = build_runs(spec, config_dir)
+        self.assertEqual(len(runs), 12)
+        for run in runs:
+            overlay = run['overlay']
+            for costmap in ('global_costmap', 'local_costmap'):
+                params = overlay[costmap][costmap]['ros__parameters']
+                self.assertEqual(
+                    params['obstacle_layer']['scan']['obstacle_min_range'],
+                    0.35,
+                )
+                padding = params['footprint_padding']
+                inflation = params['inflation_layer']['inflation_radius']
+                inscribed = 0.245 + padding
+                self.assertGreaterEqual(
+                    inflation, inscribed,
+                    f'{run["name"]} {costmap} inflation below inscribed radius',
+                )
 
 
 if __name__ == '__main__':
