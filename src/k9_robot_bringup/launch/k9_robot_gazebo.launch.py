@@ -47,6 +47,7 @@ def launch_setup(context):
         world = str(candidate)
 
     gui = LaunchConfiguration('gui').perform(context).lower() == 'true'
+    cmd_vel_topic = LaunchConfiguration('cmd_vel_topic').perform(context)
     gazebo = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(
             Path(get_package_share_directory('ros_gz_sim')) / 'launch/gz_sim.launch.py')),
@@ -59,7 +60,10 @@ def launch_setup(context):
                     get_package_share_directory("k9_ros2_nav")
                 ) / "launch/ld06_filter.launch.py"
             )
-        )
+        ),
+        launch_arguments={
+            'self_return_range_m': LaunchConfiguration('self_return_range_m'),
+        }.items(),
     )
 
     oak_floor_filter = IncludeLaunchDescription(
@@ -97,7 +101,7 @@ def launch_setup(context):
 
     joints = spawner(['joint_state_broadcaster'])
     drive = spawner(['diff_drive_controller'],
-                    '--ros-args -r /diff_drive_controller/cmd_vel:=/cmd_vel_nav '
+                    f'--ros-args -r /diff_drive_controller/cmd_vel:={cmd_vel_topic} '
                     '-r /diff_drive_controller/odom:=/odom')
     ears = spawner(['ears_position_controller'])
 
@@ -150,5 +154,21 @@ def generate_launch_description():
         DeclareLaunchArgument('world', default_value=str(bringup / 'worlds/empty_world.sdf')),
         DeclareLaunchArgument('gui', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument(
+            'self_return_range_m',
+            default_value='0.20',
+            description=(
+                'LD06 self-return cutoff (m) applied by ld06_filter; '
+                'the raw scan stays on /scan_raw.'
+            ),
+        ),
+        DeclareLaunchArgument(
+            'cmd_vel_topic',
+            default_value='/cmd_vel_nav',
+            description=(
+                'Diff-drive cmd_vel topic; /cmd_vel_nav for direct tuning, '
+                '/diff_drive_controller/cmd_vel for the full safety chain'
+            ),
+        ),
         OpaqueFunction(function=launch_setup),
     ])

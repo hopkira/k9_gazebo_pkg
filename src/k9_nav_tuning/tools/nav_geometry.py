@@ -119,6 +119,33 @@ def min_box_clearance(poly, boxes):
     return best, name
 
 
+def footprint_circle_clearance(
+    x, y, yaw, circle_x, circle_y, radius,
+    half_length=0.525, half_width=0.245,
+):
+    """Signed clearance from an oriented footprint rectangle to a circle.
+
+    Negative clearance means the circle overlaps the robot footprint.
+    """
+    if (
+        radius < 0.0
+        or half_length <= 0.0
+        or half_width <= 0.0
+        or not all(math.isfinite(v) for v in (
+            x, y, yaw, circle_x, circle_y, radius,
+            half_length, half_width,
+        ))
+    ):
+        raise ValueError("invalid footprint or circle geometry")
+    dx, dy = circle_x - x, circle_y - y
+    c, s = math.cos(yaw), math.sin(yaw)
+    local_x = c * dx + s * dy
+    local_y = -s * dx + c * dy
+    qx = max(-half_length, min(half_length, local_x))
+    qy = max(-half_width, min(half_width, local_y))
+    return math.hypot(local_x - qx, local_y - qy) - radius
+
+
 def point_box_clearance(point, box):
     cx, cy = box['center']
     sx, sy = box['size']

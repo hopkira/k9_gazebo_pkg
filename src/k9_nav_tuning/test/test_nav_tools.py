@@ -20,6 +20,7 @@ from doorway_world import (  # noqa: E402
     write_world,
 )
 from nav_geometry import (  # noqa: E402
+    footprint_circle_clearance,
     footprint_polygon,
     min_box_clearance,
     path_min_clearance,
@@ -79,6 +80,17 @@ class DoorwayWorldTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             Scenario(door_x=-1.0, corridor_start_x=-0.6)
 
+    def test_follow_person_model_only_when_requested(self):
+        plain = build_sdf(scenario_metadata(Scenario()))
+        self.assertNotIn('follow_target_person', plain)
+        with_person = build_sdf(
+            scenario_metadata(Scenario(follow_person=True))
+        )
+        self.assertIn('name="follow_target_person"', with_person)
+        self.assertIn('<cylinder><radius>0.25</radius>'
+                      '<length>1.45</length></cylinder>', with_person)
+        self.assertIn('<sphere><radius>0.18</radius></sphere>', with_person)
+
     def test_write_world_creates_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'nested' / 'world.sdf'
@@ -111,6 +123,26 @@ class GeometryTest(unittest.TestCase):
         poly = footprint_polygon(goal['x'], goal['y'], goal['yaw'])
         clearance, _ = min_box_clearance(poly, self.meta['boxes'])
         self.assertGreater(clearance, 0.4)
+
+    def test_follow_person_sized_circle_clearance(self):
+        # Nominal heel geometry: person centre 0.55 m left of K9 and 0.056 m
+        # behind; 0.25 m person radius vs 0.245 m footprint half-width.
+        clearance = footprint_circle_clearance(
+            0.0, 0.0, 0.0, -0.056, 0.55, 0.25
+        )
+        self.assertAlmostEqual(clearance, 0.55 - 0.245 - 0.25, places=6)
+        ahead = footprint_circle_clearance(
+            0.0, 0.0, 0.0, 0.8, 0.0, 0.25
+        )
+        self.assertAlmostEqual(ahead, 0.8 - 0.525 - 0.25, places=6)
+        overlap = footprint_circle_clearance(
+            0.0, 0.0, 0.0, 0.2, 0.0, 0.25
+        )
+        self.assertLess(overlap, 0.0)
+        rotated = footprint_circle_clearance(
+            0.0, 0.0, math.pi / 2.0, -0.55, 0.0, 0.25
+        )
+        self.assertAlmostEqual(rotated, 0.55 - 0.245 - 0.25, places=6)
 
     def test_path_through_offset_door_can_collide(self):
         points = [(1.0, 0.0), (2.0, 0.0), (3.0, 0.0)]

@@ -34,6 +34,9 @@ Options:
 ros2 launch k9_robot_bringup k9_robot_gazebo.launch.py gui:=false rviz:=false
 ros2 launch k9_robot_bringup k9_robot_gazebo.launch.py \
   world:="$(ros2 pkg prefix --share k9_robot_bringup)/worlds/kitchen.sdf"
+# Optional: widen the LD06 self-return exclusion if the physical head/panel
+# shadow is larger than the simulated shell (default 0.20 m).
+ros2 launch k9_robot_bringup k9_robot_gazebo.launch.py self_return_range_m:=0.35
 ```
 
 The default empty world is self-contained. Meshes, worlds and controller YAML
@@ -62,7 +65,7 @@ Xacro geometry changes.
 
 | ROS topic | Type | Owner / use |
 | --- | --- | --- |
-| `/cmd_vel_nav` | `geometry_msgs/msg/TwistStamped` | Input to diff-drive controller |
+| `/cmd_vel_nav` | `geometry_msgs/msg/TwistStamped` | Default diff-drive input; set `cmd_vel_topic:=/diff_drive_controller/cmd_vel` to accept the drive safety gate output instead |
 | `/odom` | `nav_msgs/msg/Odometry` | Wheel-feedback odometry from controller |
 | `/tf` | `tf2_msgs/msg/TFMessage` | Controller: `odom → base_footprint`; robot_state_publisher: moving robot joints |
 | `/tf_static` | `tf2_msgs/msg/TFMessage` | Fixed robot joints from robot_state_publisher |
@@ -80,7 +83,11 @@ Jazzy's `diff_drive_controller` requires **TwistStamped** with a current timesta
 in simulation time. An unstamped `Twist` publisher is not compatible. When Nav2
 is added, configure stamped output throughout its velocity pipeline and remap
 its final command output to `/cmd_vel_nav`. Existing teleoperation that publishes
-`Twist` will need an explicit stamped adapter or publisher update.
+`Twist` will need an explicit stamped adapter or publisher update. The
+`cmd_vel_topic` launch argument exists so the same simulated robot can run
+either direct Nav2 tuning (`/cmd_vel_nav`) or the full production command path
+(`/diff_drive_controller/cmd_vel` from `drive_safety_gate`); the default stays
+`/cmd_vel_nav`.
 The Gazebo bridge carries only clock and sensors; it does not bridge commands,
 odometry, joint states, or TF.
 
@@ -152,3 +159,11 @@ A live Jetson Orin NX run is now verified: GPU sensor rendering, controller
 activation, drive/stop behaviour, ear actuation and sensor TF. See
 [Jetson simulation validation](docs/SIMULATION_VALIDATION.md) for measurements,
 reproduction commands and remaining limits.
+
+## Future simulation work
+
+- Model the six downward VL53L0X cliff sensors in Gazebo, bridge their ranges
+  and exercise the real threshold/drop-off logic in worlds with gaps. On the
+  current infinite flat plane they cannot be meaningfully tested;
+  `sim_safety_inputs.py` only supplies synthetic CLEAR states and explicit
+  overrides to verify the drive safety gate response.

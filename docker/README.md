@@ -18,6 +18,11 @@ without changing source code.
 5. A bounded forward command on `/cmd_vel_nav` moves the robot and zero/no
    command stops it (domain 19, isolated from the robot's domain 9).
 
+The image also installs `ros-${ROS_DISTRO}-twist-mux` and
+`ros-${ROS_DISTRO}-nav2-collision-monitor` so the follow and doorway
+evaluations can exercise the full simulated command path
+(`twist_mux → Collision Monitor → drive_safety_gate → diff drive`).
+
 The run is headless under `xvfb-run` with software OpenGL
 (`LIBGL_ALWAYS_SOFTWARE=1`) so the `gpu_lidar` / `rgbd_camera` sensors work on
 a CI runner with no GPU.

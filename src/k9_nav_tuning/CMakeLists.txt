@@ -14,6 +14,11 @@ install(
     tools/nav_sweep.py
     tools/doorway_world.py
     tools/follow_target_sim.py
+    tools/follow_gt_eval.py
+    tools/follow_safety_eval.py
+    tools/sim_safety_inputs.py
+    tools/sim_safety_ready.py
+    tools/sim_spin_server.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

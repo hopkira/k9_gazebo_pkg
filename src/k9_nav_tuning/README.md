@@ -16,10 +16,15 @@ also works on ROS 2 Jazzy (Gazebo Harmonic).
 | `tools/nav_overlay.py` | Dotted-key YAML overlay merging helpers. |
 | `tools/nav_eval.py` | Starts the headless simulation, waits for clock/odom, starts `k9_ros2_nav` with the overlay, sends one `NavigateToPose` goal, records metrics to `result.json`, and shuts both launches down. |
 | `tools/nav_sweep.py` | Runs a grid of scenario axes × parameter tunings, one isolated process per run, and writes `summary.md`, `summary.json` and `summary.csv`. |
-| `tools/follow_scenario.py` | Pure first-step follow-me route, right-hand heel geometry, world-to-base transform and synthetic five-anchor UWB range maths. |
+| `tools/follow_scenario.py` | Pure open-room follow-me route, right-hand heel geometry, world-to-base transform and synthetic five-anchor UWB range maths. |
 | `tools/follow_target_sim.py` | ROS 2 simulated moving target: publishes `/k9/follow/target_pose` in `odom` and `/k9/uwb/ranges` using the real `uwb_*_link` TF positions. |
+| `tools/follow_gt_eval.py` | End-to-end open-room follow evaluator; starts Gazebo plus the follow runtime, triggers the route and records final heel/yaw error, speed envelope and command-chain usage. Also runs `--turn-case stationary_left|stationary_right|follow_left|follow_right` checks. |
+| `tools/follow_safety_eval.py` | Live safety-path checks for a cliff override trip/latch and a Collision Monitor wall stop. |
+| `tools/sim_safety_inputs.py` | Publishes fresh CLEAR cliff states, accepts `/k9/sim_safety/cliff_override`, and republishes `/scan` as near-field-filtered `/k9/sim/safety_scan` for the simulator Collision Monitor config. |
+| `tools/sim_spin_server.py` | Minimal Nav2-compatible `/spin` action server for the headless follow runtime (`/cmd_vel_nav` through twist_mux, Collision Monitor and drive_safety_gate); production uses Nav2 `behavior_server`. |
 | `config/sweep_doorway.yaml` | Default sweep: door widths `0.70/0.80/0.90 m` × four tunings (recommended, compact costmap, slower/shorter lookahead, compact+slow). |
 | `config/sim_scan_overlay.yaml` | Base overlay applied to every tuning: ignores LD06 returns below `0.35 m` so simulated/real head and control-panel self-returns do not poison the costmaps. |
+| `launch/follow_ground_truth.launch.py` | Open-room follow runtime: `follow_controller → twist_mux → Collision Monitor → drive_safety_gate` plus simulated target, UWB and cliff inputs. |
 | `launch/sim_nav.launch.py` | Manual/interactive bring-up of the simulation plus Nav2 with an optional overlay. |
 
 ## Metrics (per run, `result.json` / `summary.csv`)
@@ -106,45 +111,164 @@ sets `obstacle_layer.scan.obstacle_min_range: 0.35` in both costmaps so those
 near-field self-returns (and the larger real head/control-panel shadow) do not
 become phantom obstacles.
 
-## Follow-me first-step target simulator
+## Ground-truth follow-me simulation
 
-This is the first simulation hook for the follow-me capability. It is not a
-Gazebo person model yet; it provides a repeatable moving target and synthetic
-UWB observations so the executive tree, heel geometry and `uwb_position_node`
-can be developed before LD06/OAK-D tracking is connected.
+The follow-me simulation now uses a physical person-sized Gazebo obstacle
+(0.25 m radius torso, 1.45 m tall, plus a 0.18 m head sphere) instead of a
+purely virtual target. `follow_target_sim.py` keeps the model on the scripted
+route through Gazebo Transport `/world/<world>/set_pose`; service calls run on
+a latest-pose background worker so a slow `set_pose` reply cannot stall the
+50 Hz ROS target stream. The target pose is still supplied as ground truth,
+with synthetic UWB ranges from the real `base_link -> uwb_*_link` TF positions.
 
-`follow_scenario.py` defines a 17 second route: wait at 0.70 m, walk forward at
-0.15 m/s to 1.90 m, pause, turn right through 90 degrees, walk 0.50 m and stop.
-The same module computes the right-hand heel pose and exact fixed-height UWB
-ranges from anchor positions in `base_link`.
+`follow_scenario.py` defines a 35.3 s open-room route with smooth clothoid
+ease-in/ease-out at every arc entry and exit. The person waits 4 s at
+`(0.60, 0.55)` while K9 comes to heel on the right side, then walks with a
+1.20 m/s speed cap and 0.20 m/s² ramps through four alternating 90° turns with
+different radii: a straight to `x = 5.90`, a 90° right arc (R 1.4 m, limit
+0.80 m/s), a south straight, a 90° left S-bend (R 1.0 m, limit 0.65 m/s), a
+short east straight, a 90° right arc (R 1.2 m, limit 0.75 m/s), a south
+straight, a 90° left arc (R 0.9 m, limit 0.65 m/s) and a 2.0 m final east straight
+before stopping. The heel is 0.55 m to the person's right and 0.056 m ahead
+along their heading, placing the person at `(-0.056, +0.55)` m in K9
+`base_link` between the origin and the LD06 at `x = -0.112 m`.
 
-Generate a 2.4 m wide corridor with an 80 cm doorway at 4 m for the route:
+Following is a relative-pose problem. `follow_target_sim.py` computes the
+person's true pose in K9 `base_link` from the true Gazebo poses and encodes it
+into an `odom`-frame `/k9/follow/target_pose` using a time-paired wheel-odom
+correction. The correction is updated from matched pose/odom timestamps and
+lightly smoothed, avoiding sawtooth target motion when Gazebo `pose/info`
+updates at a different rate than wheel odometry. `follow_gt_eval.py` measures
+heel error and person clearance from the true Gazebo poses and reports wheel
+odometry drift separately.
 
-```bash
-python3 tools/doorway_world.py --out /tmp/follow_world.sdf \
-  --corridor-width 2.4 --door-x 4.0 --goal-depth 1.4
+`follow_ground_truth.launch.py` runs the follow stack through the production
+command path:
+
+```text
+follow_controller -> twist_mux -> Collision Monitor -> drive_safety_gate
+                  -> /diff_drive_controller/cmd_vel -> diff drive
 ```
 
-With the usual simulation and a sensor TF tree running:
+K9's BT ticks at its normal 5 Hz rate while `FollowMeManager` publishes heel
+goals from a separate 50 Hz timer (`follow_me.heel_publish_rate_hz`); the
+controller estimates goal velocity over a short window so the 50 Hz heel
+stream stays smooth even when target/pose streams run at different rates.
+Person-aware avoidance uses clearance to the oriented footprint with a 0.12 m
+margin and 1.5 s⁻¹ gain. The speed governor starts `RESTRICTED` (0.20 m/s,
+0.40 rad/s) and switches to `OPEN` (1.30 m/s, 1.25 rad/s) only after ≥2.20 m
+LD06 clearance is held for 0.50 s; clearance below 1.60 m or a stale/missing
+scan drops it back immediately.
+
+The simulator uses `k9_ros2_nav/config/drive_collision_sim.yaml` and sanitized
+`/k9/sim/safety_scan` (LD06 near-field self-returns masked, simulated ear
+floor returns excluded, and headless OAK timestamps absent). Because the
+scripted person is teleported alongside K9, the simulation-only Collision
+Monitor uses a 0.20 s approach prediction horizon; a 1.5 s static-obstacle
+projection treats the co-moving person as stationary and clips every heel turn.
+The simulator Collision Monitor still treats the person and walls as hard
+obstacles and stops on footprint intrusion; production `drive_collision.yaml`
+keeps the 1.5 s horizon and full scan/OAK/ear source set.
+
+`follow_ground_truth.launch.py` waits for `/k9/cliff/states` to be live before
+starting the command path, and passes `gate_startup_timeout_s:=6.0` so the
+simulated gate's startup grace covers DDS discovery on a loaded container. The
+gate still outputs zero whenever cliff input is missing; the production default
+remains 2.0 s. `nav_eval.py --command-path` uses the same simulation grace.
+
+The LD06 self-return cutoff is a single launch argument:
 
 ```bash
-ros2 run k9_nav_tuning follow_target_sim.py --ros-args \
-  -p use_sim_time:=true -p range_sigma_m:=0.03 -p seed:=7
+ros2 launch k9_system_pkg k9.launch.py self_return_range_m:=0.35
+ros2 launch k9_robot_bringup k9_robot_gazebo.launch.py self_return_range_m:=0.35
 ```
 
-The node publishes:
+`self_return_range_m` (default `0.20`) is forwarded through the LD06 filter and
+the follow simulation stack (follow evaluation defaults to `0.35`); the filter
+node parameter remains `minimum_range`. Widen it for the real head/panel shadow
+without changing driver code.
 
-- `/k9/follow/target_pose` (`geometry_msgs/PoseStamped`, `odom`): ground-truth
-  person position and heading; consumed by the follow-me executive.
+Run the end-to-end open-room follow evaluation:
+
+```bash
+python3 /ws/install/k9_nav_tuning/lib/k9_nav_tuning/follow_gt_eval.py \
+  --outdir /out/follow_gt
+```
+
+Voice-turn command checks (`TURN_LEFT` / `TURN_RIGHT`):
+
+```bash
+# Stationary/not-following: ±90° in-place Spin through /cmd_vel_nav.
+python3 /ws/install/k9_nav_tuning/lib/k9_nav_tuning/follow_gt_eval.py \
+  --turn-case stationary_left --outdir /out/turn_stationary_left
+python3 /ws/install/k9_nav_tuning/lib/k9_nav_tuning/follow_gt_eval.py \
+  --turn-case stationary_right --outdir /out/turn_stationary_right
+
+# Following at heel: forward left arc / reverse right arc around the target.
+python3 /ws/install/k9_nav_tuning/lib/k9_nav_tuning/follow_gt_eval.py \
+  --turn-case follow_left --outdir /out/turn_follow_left
+python3 /ws/install/k9_nav_tuning/lib/k9_nav_tuning/follow_gt_eval.py \
+  --turn-case follow_right --outdir /out/turn_follow_right
+```
+
+The follow routes `turn_left_standing` / `turn_right_standing` keep the target
+in place for 6 s so K9 reaches heel, rotate the target yaw by ±90° over 0.4 s,
+then wait. `--turn-case follow_*` selects the matching route and issues the
+verbal command just before the target starts rotating; `stationary_*` places
+the physical person clear of the spawn origin, leaves following idle and issues
+the command directly. A stationary pivot uses Nav2 `/spin` (`sim_spin_server.py`
+in the headless runtime) and checks the ±90° true-yaw change with near-zero
+position drift; a following arc checks heel/yaw settle, target yaw, positive
+person clearance and the full command chain. Arc speeds are capped by the
+`OPEN`/`RESTRICTED` governor (`turn_arc_speed_mps` default 0.45 m/s; 0.20 m/s in
+`RESTRICTED`), left arcs drive forward (`v > 0, ω > 0`) and right arcs reverse
+(`v < 0, ω < 0`).
+
+Run the safety-path checks (each starts its own simulation):
+
+```bash
+python3 /ws/install/k9_nav_tuning/lib/k9_nav_tuning/follow_safety_eval.py \
+  --case cliff --outdir /out/follow_safety_cliff
+python3 /ws/install/k9_nav_tuning/lib/k9_nav_tuning/follow_safety_eval.py \
+  --case collision --outdir /out/follow_safety_collision
+```
+
+`cliff` trips the front-left cliff code while following and checks that K9
+stops and stays latched after the vector returns CLEAR. `collision` puts the
+doorway wall ahead of the follow route and checks that Collision Monitor
+reduces the muxed command before the wall with no footprint overlap.
+
+To run the doorway scenario through `twist_mux`, Collision Monitor and the
+drive safety gate instead of the direct tuning input, add `--command-path` to
+`nav_eval.py`:
+
+```bash
+python3 /ws/install/k9_nav_tuning/lib/k9_nav_tuning/nav_eval.py \
+  --outdir /out/fullchain_doorway --command-path \
+  --door-width 0.80 --door-offset 0.20 --approach-angle-deg 30 \
+  --overlay /ws/install/k9_nav_tuning/share/k9_nav_tuning/config/sim_scan_overlay.yaml \
+  --fail-on-unsuccessful
+```
+
+`--command-path` starts `command_path.launch.py` and `sim_safety_inputs.py`,
+releases Watch mode, and records nonzero command counts and peak linear speed
+for `/cmd_vel_nav`, `/k9/mux/cmd_vel`, `/k9/collision/cmd_vel` and
+`/diff_drive_controller/cmd_vel`. The default `nav_eval.py` behavior remains
+the direct `/cmd_vel_nav` tuning path.
+
+The follow runtime publishes:
+
+- `/k9/follow/target_pose` (`geometry_msgs/PoseStamped`, `odom`): relative
+  ground-truth person pose encoded in odom; consumed by the follow executive.
+- `/k9/follow/heel_goal` (`geometry_msgs/PoseStamped`, `odom`): 50 Hz heel
+  setpoint from the follow-manager timer.
 - `/k9/uwb/ranges` (`k9_interfaces_pkg/UwbRanges`): blocks compatible with
   `k9_tracker_pkg/uwb_position_node`; ranges use the actual `uwb_head_link`,
   `uwb_fr_link`, `uwb_fl_link`, `uwb_rr_link` and `uwb_rl_link` TF positions.
 
-The target route and heel offsets are deliberately slow and in open corridor
-space while the follow controller is commissioned. Narrow-door single-file
-behaviour, the LD06 leg tracker, OAK-D person confirmation, target loss and
-moving obstacles are the next stages.
-
+Narrow-door single-file behaviour, the LD06 leg tracker, OAK-D person
+confirmation, target loss, noisy perception, and Gazebo cliff/floor sensors
+that mirror the real robot are the next stages.
 ## Writing a sweep spec
 
 ```yaml

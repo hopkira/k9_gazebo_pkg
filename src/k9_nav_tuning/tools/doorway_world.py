@@ -39,6 +39,9 @@ class Scenario:
     goal_x: Optional[float] = None
     goal_y: Optional[float] = None
     goal_yaw_deg: Optional[float] = None
+    follow_person: bool = False
+    follow_person_x: float = 0.60
+    follow_person_y: float = 0.55
 
     def __post_init__(self):
         if self.door_width <= 0.30:
@@ -187,6 +190,36 @@ def build_sdf(meta: dict) -> str:
 
     lines.extend([
         '    </model>',
+    ])
+    if sc.get('follow_person'):
+        lines.extend([
+            '    <!-- Person-sized ground-truth follow target: visual + collision. -->',
+            '    <model name="follow_target_person">',
+            '      <static>true</static>',
+            f'      <pose>{_fmt([sc.get("follow_person_x", 0.60), sc.get("follow_person_y", 0.55), 0.0, 0.0, 0.0, 0.0])}</pose>',
+            '      <link name="body">',
+            '        <collision name="torso_collision">',
+            '          <pose>0 0 0.725 0 0 0</pose>',
+            '          <geometry><cylinder><radius>0.25</radius><length>1.45</length></cylinder></geometry>',
+            '        </collision>',
+            '        <collision name="head_collision">',
+            '          <pose>0 0 1.63 0 0 0</pose>',
+            '          <geometry><sphere><radius>0.18</radius></sphere></geometry>',
+            '        </collision>',
+            '        <visual name="torso_visual">',
+            '          <pose>0 0 0.725 0 0 0</pose>',
+            '          <geometry><cylinder><radius>0.25</radius><length>1.45</length></cylinder></geometry>',
+            '          <material><ambient>0.85 0.35 0.12 1</ambient><diffuse>0.95 0.42 0.15 1</diffuse></material>',
+            '        </visual>',
+            '        <visual name="head_visual">',
+            '          <pose>0 0 1.63 0 0 0</pose>',
+            '          <geometry><sphere><radius>0.18</radius></sphere></geometry>',
+            '          <material><ambient>0.85 0.68 0.52 1</ambient><diffuse>0.96 0.80 0.65 1</diffuse></material>',
+            '        </visual>',
+            '      </link>',
+            '    </model>',
+        ])
+    lines.extend([
         '    <!-- Visual-only marker at the generated goal; no collision. -->',
         '    <model name="goal_marker">',
         '      <static>true</static>',

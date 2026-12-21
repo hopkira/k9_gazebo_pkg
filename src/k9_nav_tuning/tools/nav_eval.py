@@ -26,16 +26,19 @@ from pathlib import Path
 
 import rclpy
 from action_msgs.msg import GoalStatus
+from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import TwistStamped
 from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import Odometry, Path as RosPath
 from sensor_msgs.msg import LaserScan
+from std_msgs.msg import UInt8MultiArray
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from rosgraph_msgs.msg import Clock
+from std_srvs.srv import SetBool
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from doorway_world import (  # noqa: E402
@@ -59,6 +62,12 @@ NAV_NODES = (
     'behavior_server',
     'velocity_smoother',
     'bt_navigator',
+)
+CHAIN_TOPICS = (
+    '/cmd_vel_nav',
+    '/k9/mux/cmd_vel',
+    '/k9/collision/cmd_vel',
+    '/diff_drive_controller/cmd_vel',
 )
 LIFECYCLE_ACTIVE = 3
 STATUS_NAMES = {
@@ -99,6 +108,10 @@ class EvalNode(Node):
         self.scan_forward_min = math.inf
         self.scan_forward_close_max = 0
         self.scan_forward_ranges = []
+        self.cliff_count = 0
+        self.cmd_counts = {topic: 0 for topic in CHAIN_TOPICS}
+        self.cmd_nonzero = {topic: 0 for topic in CHAIN_TOPICS}
+        self.max_cmd_linear = {topic: 0.0 for topic in CHAIN_TOPICS}
         self._subs = [
             self.create_subscription(
                 Clock, '/clock', self._on_clock, qos_profile_sensor_data),
@@ -108,7 +121,14 @@ class EvalNode(Node):
                 RosPath, '/plan', self._on_plan, qos_profile_sensor_data),
             self.create_subscription(
                 LaserScan, '/scan', self._on_scan, qos_profile_sensor_data),
+            self.create_subscription(
+                UInt8MultiArray, '/k9/cliff/states', self._on_cliff, 10),
         ]
+        for topic in CHAIN_TOPICS:
+            self._subs.append(self.create_subscription(
+                TwistStamped, topic,
+                lambda msg, t=topic: self._on_cmd(t, msg), 10,
+            ))
 
     def _on_clock(self, msg):
         self.clock_msg = msg
@@ -140,6 +160,18 @@ class EvalNode(Node):
             self.scan_forward_close_max = close
         if forward:
             self.scan_forward_ranges = forward
+
+    def _on_cliff(self, msg):
+        self.cliff_count += 1
+
+    def _on_cmd(self, topic, msg):
+        self.cmd_counts[topic] += 1
+        speed = abs(float(msg.twist.linear.x))
+        angular = abs(float(msg.twist.angular.z))
+        if speed > 0.005 or angular > 0.005:
+            self.cmd_nonzero[topic] += 1
+        if speed > self.max_cmd_linear[topic]:
+            self.max_cmd_linear[topic] = speed
 
     def sim_time(self):
         if self.clock_msg is None:
@@ -430,7 +462,8 @@ def run_evaluation(args):
     rclpy.init()
     node = EvalNode()
     sim_proc = nav_proc = None
-    sim_handle = nav_handle = None
+    safety_proc = cliff_proc = None
+    sim_handle = nav_handle = safety_handle = cliff_handle = None
     goal_handle = None
     result_future = None
     goal_sent = False
@@ -443,6 +476,8 @@ def run_evaluation(args):
             'ros2', 'launch', 'k9_robot_bringup', 'k9_robot_gazebo.launch.py',
             f'world:={world_path}', 'gui:=false', 'rviz:=false',
         ]
+        if args.command_path:
+            sim_cmd.append('cmd_vel_topic:=/diff_drive_controller/cmd_vel')
         result['launches'] = {'sim': sim_cmd}
         sim_proc, sim_handle = start_launch(sim_cmd, sim_log, env)
 
@@ -473,6 +508,64 @@ def run_evaluation(args):
         )
         if not advancing:
             raise Aborted('sim_failed', 'simulation clock is not advancing')
+
+        if args.command_path:
+            safety_log = outdir / 'safety.log'
+            cliff_log = outdir / 'cliff.log'
+            result['log_files'].update({
+                'safety': str(safety_log), 'cliff': str(cliff_log),
+            })
+            nav_share = Path(get_package_share_directory('k9_ros2_nav'))
+            safety_cmd = [
+                'ros2', 'launch', 'k9_ros2_nav', 'command_path.launch.py',
+                'use_sim_time:=true',
+                'collision_config:='
+                + str(nav_share / 'config' / 'drive_collision_sim.yaml'),
+                'gate_startup_timeout_s:=6.0',
+            ]
+            cliff_cmd = [
+                'ros2', 'run', 'k9_nav_tuning', 'sim_safety_inputs.py',
+                '--ros-args', '-p', 'use_sim_time:=true',
+            ]
+            result['launches']['safety'] = safety_cmd
+            result['launches']['cliff'] = cliff_cmd
+            # Drive safety gate latches if no cliff vector arrives within its
+            # startup window, so establish the simulated cliff stream first.
+            cliff_proc, cliff_handle = start_launch(
+                cliff_cmd, cliff_log, env)
+            if not spin_until(
+                node,
+                lambda: node.cliff_count >= 3,
+                30.0,
+                proc=cliff_proc,
+            ):
+                raise Aborted(
+                    'safety_failed',
+                    'sim cliff states did not start publishing',
+                )
+            safety_proc, safety_handle = start_launch(
+                safety_cmd, safety_log, env)
+            active_safety, safety_states = wait_nav_active(
+                node, ('collision_monitor',), 60.0, proc=safety_proc)
+            result['collision_monitor_state'] = safety_states
+            if not active_safety:
+                raise Aborted(
+                    'safety_failed',
+                    f'Collision Monitor did not become active: {safety_states}',
+                )
+            if cliff_proc.poll() is not None:
+                raise Aborted(
+                    'safety_failed',
+                    f'sim_safety_inputs exited with code {cliff_proc.returncode}',
+                )
+            watch_client = node.create_client(
+                SetBool, '/k9/mux/watch_mode')
+            response = call_service(
+                node, watch_client, SetBool.Request(data=False), 15.0)
+            if response is None or not response.success:
+                raise Aborted(
+                    'safety_failed', 'failed to hand over watch_mode to navigation')
+            result['watch_mode_released'] = True
 
         nav_cmd = [
             'ros2', 'launch', 'k9_ros2_nav', 'navigation.launch.py',
@@ -554,16 +647,17 @@ def run_evaluation(args):
 
         while not result_future.done():
             rclpy.spin_once(node, timeout_sec=0.05)
-            if sim_proc.poll() is not None:
-                raise Aborted(
-                    'sim_failed',
-                    f'simulation launch exited with code {sim_proc.returncode}',
-                )
-            if nav_proc.poll() is not None:
-                raise Aborted(
-                    'nav_failed',
-                    f'navigation launch exited with code {nav_proc.returncode}',
-                )
+            for proc, outcome, label in (
+                (sim_proc, 'sim_failed', 'simulation'),
+                (nav_proc, 'nav_failed', 'navigation'),
+                (safety_proc, 'safety_failed', 'command path'),
+                (cliff_proc, 'safety_failed', 'sim safety inputs'),
+            ):
+                if proc is not None and proc.poll() is not None:
+                    raise Aborted(
+                        outcome,
+                        f'{label} launch exited with code {proc.returncode}',
+                    )
 
             sim_now = node.sim_time()
             if node.odom is not None and node.odom_count != processed_odom:
@@ -742,11 +836,20 @@ def run_evaluation(args):
         )
         result['scan_forward_close_max'] = node.scan_forward_close_max
         result['scan_forward_ranges_sample'] = node.scan_forward_ranges
+        result['cmd_counts'] = dict(node.cmd_counts)
+        result['cmd_nonzero'] = dict(node.cmd_nonzero)
+        result['max_cmd_linear_mps'] = dict(node.max_cmd_linear)
+        chain_ok = all(
+            node.cmd_nonzero[topic] > 0 for topic in CHAIN_TOPICS
+        )
+        result['command_path'] = bool(args.command_path)
+        result['chain_ok'] = bool(chain_ok) if args.command_path else None
 
         completed_ok = status == GoalStatus.STATUS_SUCCEEDED
         success = (
             completed_ok and not collision
             and goal_error <= args.success_tolerance
+            and (chain_ok or not args.command_path)
         )
         if timeout_outcome is not None:
             outcome = timeout_outcome
@@ -758,6 +861,8 @@ def run_evaluation(args):
             outcome = 'collision'
         elif goal_error > args.success_tolerance:
             outcome = 'goal_error'
+        elif args.command_path and not chain_ok:
+            outcome = 'command_path_failed'
         else:
             outcome = 'success'
         result['success'] = bool(success)
@@ -765,6 +870,7 @@ def run_evaluation(args):
         result['detail'] = (
             f'outcome={outcome} sim={sim_elapsed:.2f}s '
             f'goal_err={goal_error:.3f}m clearance={min_clearance:.3f}m'
+            + (f' chain={chain_ok}' if args.command_path else '')
         )
 
     except Aborted as exc:
@@ -795,8 +901,8 @@ def run_evaluation(args):
             except Exception:
                 pass
         finally:
-            stop_processes([nav_proc, sim_proc])
-            for handle in (nav_handle, sim_handle):
+            stop_processes([nav_proc, safety_proc, cliff_proc, sim_proc])
+            for handle in (nav_handle, safety_handle, cliff_handle, sim_handle):
                 if handle is not None:
                     try:
                         handle.close()
@@ -810,6 +916,10 @@ def run_evaluation(args):
     if result['outcome'] != 'success':
         result['sim_log_tail'] = tail_lines(sim_log)
         result['nav_log_tail'] = tail_lines(nav_log)
+        for key in ('safety', 'cliff'):
+            path = result.get('log_files', {}).get(key)
+            if path:
+                result[f'{key}_log_tail'] = tail_lines(path, 40)
 
     result_path.write_text(
         json.dumps(result, indent=2, sort_keys=True) + '\n'
@@ -839,6 +949,9 @@ def main(argv=None):
                         help='Wall seconds allowed after goal acceptance')
     parser.add_argument('--pre-spin-deg', type=float, default=0.0,
                         help='Degrees to rotate in place before sending the goal')
+    parser.add_argument('--command-path', action='store_true',
+                        help='Route Nav2 through twist_mux, Collision Monitor and '
+                             'drive_safety_gate instead of direct diff-drive input')
     parser.add_argument('--success-tolerance', type=float, default=0.35,
                         help='Maximum final XY error (m) counted as success')
     parser.add_argument('--fail-on-unsuccessful', action='store_true',

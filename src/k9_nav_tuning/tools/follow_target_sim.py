@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import math
 import random
+import threading
 import time
 
 import rclpy
 from rclpy.node import Node
 from rclpy.time import Time
 from geometry_msgs.msg import PoseStamped
+from std_msgs.msg import Bool
 from nav_msgs.msg import Odometry
 from tf2_ros import Buffer, TransformException, TransformListener
 
@@ -29,6 +31,8 @@ from follow_scenario import (
     ANCHOR_FRAMES,
     ANCHOR_IDS,
     FollowRoute,
+    normalise_angle,
+    route_for_name,
     synthetic_ranges,
     world_to_base,
 )
@@ -45,15 +49,29 @@ def _yaw_from_quaternion(q) -> float:
     )
 
 
+def _message_stamp_seconds(header) -> float:
+    stamp = header.stamp
+    sec = float(getattr(stamp, "sec", 0))
+    nsec = float(getattr(stamp, "nsec", getattr(stamp, "nanosec", 0)))
+    return sec + nsec * 1e-9
+
+
 class FollowTargetSim(Node):
     def __init__(self) -> None:
         super().__init__("follow_target_sim")
 
         self.declare_parameter("rate_hz", 10.0)
+        self.declare_parameter("route_name", "open_room")
         self.declare_parameter("range_sigma_m", 0.03)
         self.declare_parameter("tag_height_m", 0.65)
         self.declare_parameter("max_range_m", 12.0)
         self.declare_parameter("seed", 7)
+        self.declare_parameter("auto_start", True)
+        self.declare_parameter("move_gazebo_model", False)
+        self.declare_parameter("gazebo_world", "k9_doorway")
+        self.declare_parameter("gazebo_model", "follow_target_person")
+        self.declare_parameter("gazebo_pose_timeout_ms", 100)
+        self.declare_parameter("gazebo_pose_rate_hz", 20.0)
 
         rate_hz = float(self.get_parameter("rate_hz").value)
         if not math.isfinite(rate_hz) or rate_hz <= 0.0:
@@ -75,10 +93,80 @@ class FollowTargetSim(Node):
         if not math.isfinite(self.max_range_m) or self.max_range_m <= 0.0:
             raise ValueError("max_range_m must be finite and positive")
 
-        self.route = FollowRoute()
+        self.route_name = str(
+            self.get_parameter("route_name").value
+        ).strip() or "open_room"
+        self.route = route_for_name(self.route_name)
+        self.started = bool(self.get_parameter("auto_start").value)
         self.start_s = None
         self.robot_pose = None
         self.block_index = 0
+
+        self.move_gazebo_model = bool(
+            self.get_parameter("move_gazebo_model").value
+        )
+        self.gazebo_world = str(
+            self.get_parameter("gazebo_world").value
+        ).strip()
+        self.gazebo_model = str(
+            self.get_parameter("gazebo_model").value
+        ).strip()
+        self.gazebo_pose_timeout_ms = int(
+            self.get_parameter("gazebo_pose_timeout_ms").value
+        )
+        if self.gazebo_pose_timeout_ms <= 0:
+            raise ValueError("gazebo_pose_timeout_ms must be positive")
+        self.gazebo_pose_rate_hz = float(
+            self.get_parameter("gazebo_pose_rate_hz").value
+        )
+        if (
+            not math.isfinite(self.gazebo_pose_rate_hz)
+            or self.gazebo_pose_rate_hz <= 0.0
+        ):
+            raise ValueError("gazebo_pose_rate_hz must be finite and positive")
+        self._gz_node = None
+        self._gz_synced = False
+        self._gz_true_robot_pose = None
+        self._gz_pose_type = None
+        self._gz_bool_type = None
+        self._gz_pose_service = ""
+        self._odom_history = []
+        self._odom_lock = threading.Lock()
+        self._world_to_odom = None
+        self._latest_true_pose = None
+        self._last_correction_stamp = -1.0
+        if self.move_gazebo_model:
+            if not self.gazebo_world or not self.gazebo_model:
+                raise ValueError("gazebo_world and gazebo_model must be non-empty")
+            try:
+                import gz.transport as gz_transport
+                from gz.msgs.pose_pb2 import Pose as GazeboPose
+                from gz.msgs.pose_v_pb2 import Pose_V as GazeboPoseV
+                from gz.msgs.boolean_pb2 import Boolean as GazeboBoolean
+            except ImportError as exc:
+                raise RuntimeError(
+                    "move_gazebo_model requires the Gazebo Python transport "
+                    "and message bindings"
+                ) from exc
+            self._gz_node = gz_transport.Node()
+            self._gz_pose_node = gz_transport.Node()
+            self._gz_pose_type = GazeboPose
+            self._gz_bool_type = GazeboBoolean
+            self._gz_pose_service = f"/world/{self.gazebo_world}/set_pose"
+            self._gz_pose_node.subscribe(
+                GazeboPoseV,
+                f"/world/{self.gazebo_world}/pose/info",
+                self._on_gz_pose_info,
+            )
+            self._gz_lock = threading.Lock()
+            self._gz_pending_pose = None
+            self._gz_stop = threading.Event()
+            self._gz_worker = threading.Thread(
+                target=self._gz_sync_loop,
+                name="gazebo_person_sync",
+                daemon=True,
+            )
+            self._gz_worker.start()
         self.sync_epoch = time.time_ns() & 0xffffffff
 
         self.tf_buffer = Buffer()
@@ -93,11 +181,27 @@ class FollowTargetSim(Node):
         self.odom_sub = self.create_subscription(
             Odometry, "/odom", self._on_odom, 10
         )
+        self.start_sub = self.create_subscription(
+            Bool, "/k9/follow/start", self._on_start, 10
+        )
         self.timer = self.create_timer(1.0 / rate_hz, self._tick)
+        if self.move_gazebo_model:
+            self.gazebo_pose_timer = self.create_timer(
+                1.0 / self.gazebo_pose_rate_hz, self._tick_gazebo_pose
+            )
         self.get_logger().info(
             "follow_target_sim ready: /k9/follow/target_pose and "
             "/k9/uwb/ranges"
+            + (
+                f"; moving Gazebo model {self.gazebo_model!r}"
+                if self.move_gazebo_model else ""
+            )
         )
+
+    def _on_start(self, msg: Bool) -> None:
+        if msg.data and not self.started:
+            self.started = True
+            self.start_s = None
 
     def _on_odom(self, msg: Odometry) -> None:
         p = msg.pose.pose.position
@@ -107,6 +211,33 @@ class FollowTargetSim(Node):
         yaw = _yaw_from_quaternion(q)
         if all(math.isfinite(v) for v in (x, y, yaw)):
             self.robot_pose = (x, y, yaw)
+            stamp = _message_stamp_seconds(msg.header)
+            if stamp > 0.0:
+                with self._odom_lock:
+                    self._odom_history.append((stamp, x, y, yaw))
+                    del self._odom_history[:-250]
+
+    def _odom_at(self, stamp_s: float):
+        with self._odom_lock:
+            history = list(self._odom_history)
+        if not history:
+            return None
+        if stamp_s <= history[0][0]:
+            return history[0][1:]
+        if stamp_s >= history[-1][0]:
+            return history[-1][1:]
+        for (t0, x0, y0, yaw0), (t1, x1, y1, yaw1) in zip(
+            history, history[1:]
+        ):
+            if t0 <= stamp_s <= t1:
+                span = max(1e-9, t1 - t0)
+                u = (stamp_s - t0) / span
+                return (
+                    x0 + (x1 - x0) * u,
+                    y0 + (y1 - y0) * u,
+                    normalise_angle(yaw0 + normalise_angle(yaw1 - yaw0) * u),
+                )
+        return history[-1][1:]
 
     def _anchor_positions_base(self):
         anchors = []
@@ -125,20 +256,178 @@ class FollowTargetSim(Node):
             anchors.append((float(t.x), float(t.y), float(t.z)))
         return anchors
 
+    def _on_gz_pose_info(self, msg) -> None:
+        stamp_s = _message_stamp_seconds(msg.header)
+        for pose in msg.pose:
+            if pose.name == "k9_robot":
+                q = pose.orientation
+                yaw = _yaw_from_quaternion(q)
+                values = (
+                    float(pose.position.x),
+                    float(pose.position.y),
+                    yaw,
+                )
+                if all(math.isfinite(v) for v in values):
+                    first = self._gz_true_robot_pose is None
+                    self._gz_true_robot_pose = values
+                    self._latest_true_pose = (stamp_s, values)
+                    if first:
+                        self.get_logger().info(
+                            "Gazebo true K9 pose available: using it for "
+                            "relative ground-truth target pose"
+                        )
+                break
+
+    def _update_world_to_odom(self) -> None:
+        """Pair true and wheel poses at the same stamp for a smooth target."""
+        if self._latest_true_pose is None:
+            return
+        stamp_s, true_pose = self._latest_true_pose
+        if stamp_s <= 0.0 or stamp_s <= self._last_correction_stamp:
+            return
+        with self._odom_lock:
+            if not self._odom_history:
+                return
+            latest_odom_stamp = self._odom_history[-1][0]
+        if abs(latest_odom_stamp - stamp_s) > 0.08:
+            # Stale/out-of-order pose stamp: skip this sample rather than
+            # corrupting the correction with a mismatched wheel pose.
+            self._last_correction_stamp = stamp_s
+            return
+        odom_pose = self._odom_at(stamp_s)
+        if odom_pose is None:
+            self._last_correction_stamp = stamp_s
+            return
+        tx, ty, tyaw = true_pose
+        ox, oy, oyaw = odom_pose
+        yaw_offset = normalise_angle(oyaw - tyaw)
+        c, s = math.cos(yaw_offset), math.sin(yaw_offset)
+        new_cx = ox - (c * tx - s * ty)
+        new_cy = oy - (s * tx + c * ty)
+        self._last_correction_stamp = stamp_s
+        old = self._world_to_odom
+        if old is None:
+            self._world_to_odom = (new_cx, new_cy, yaw_offset)
+            return
+        if (
+            math.hypot(new_cx - old[0], new_cy - old[1]) > 0.30
+            or abs(normalise_angle(yaw_offset - old[2])) > 0.30
+        ):
+            # Reject implausible single-sample correction jumps.
+            return
+        alpha = 0.25
+        self._world_to_odom = (
+            old[0] + alpha * (new_cx - old[0]),
+            old[1] + alpha * (new_cy - old[1]),
+            normalise_angle(
+                old[2] + alpha * normalise_angle(yaw_offset - old[2])
+            ),
+        )
+
+    def _route_sample(self, now_s: float):
+        if not self.started:
+            return self.route.sample(0.0)
+        if self.start_s is None:
+            self.start_s = now_s
+        return self.route.sample(now_s - self.start_s)
+
+    def _target_in_odom_frame(self, sample):
+        """Map the true target world pose into odom via a time-paired drift correction.
+
+        Recomputing the transform from the latest asynchronous true robot
+        pose causes sawtooth motion whenever pose/info updates slower than
+        wheel odometry (e.g. Jazzy). Pairing both streams at the true-pose
+        timestamp keeps the world->odom correction smooth and preserves the
+        exact relative target pose.
+        """
+        correction = self._world_to_odom
+        if correction is None:
+            return sample.x_m, sample.y_m, sample.yaw_rad
+        cx, cy, cyaw = correction
+        c, s = math.cos(cyaw), math.sin(cyaw)
+        return (
+            cx + c * sample.x_m - s * sample.y_m,
+            cy + s * sample.x_m + c * sample.y_m,
+            normalise_angle(sample.yaw_rad + cyaw),
+        )
+
+    def _tick_gazebo_pose(self) -> None:
+        if self._gz_node is None:
+            return
+        now_s = self.get_clock().now().nanoseconds * 1e-9
+        sample = self._route_sample(now_s)
+        pose = self._gz_pose_type()
+        pose.name = self.gazebo_model
+        pose.position.x = float(sample.x_m)
+        pose.position.y = float(sample.y_m)
+        pose.position.z = 0.0
+        qx, qy, qz, qw = _yaw_to_quaternion(sample.yaw_rad)
+        pose.orientation.x = qx
+        pose.orientation.y = qy
+        pose.orientation.z = qz
+        pose.orientation.w = qw
+        # Keep only the newest desired pose; the worker performs blocking
+        # Gazebo service requests off the ROS executor so target_pose and UWB
+        # updates never stall behind a slow or timed-out set_pose call.
+        with self._gz_lock:
+            self._gz_pending_pose = pose
+
+    def _gz_sync_loop(self) -> None:
+        while not self._gz_stop.is_set():
+            with self._gz_lock:
+                pose = self._gz_pending_pose
+                self._gz_pending_pose = None
+            if pose is None:
+                self._gz_stop.wait(0.005)
+                continue
+            try:
+                ok, response = self._gz_node.request(
+                    self._gz_pose_service,
+                    pose,
+                    self._gz_pose_type,
+                    self._gz_bool_type,
+                    self.gazebo_pose_timeout_ms,
+                )
+            except Exception as exc:
+                self.get_logger().warning(
+                    f"Gazebo person pose update failed: {exc}",
+                    throttle_duration_sec=2.0,
+                )
+                continue
+            if not ok or (response is not None and not response.data):
+                self.get_logger().warning(
+                    f"Gazebo person cache miss: {self._gz_pose_service} "
+                    f"for {self.gazebo_model!r} (ok={ok})",
+                    throttle_duration_sec=2.0,
+                )
+                continue
+            if not self._gz_synced:
+                self._gz_synced = True
+                self.get_logger().info(
+                    f"Gazebo person pose sync active for "
+                    f"{self.gazebo_model!r}"
+                )
+
+    def shutdown(self) -> None:
+        if self._gz_node is not None:
+            self._gz_stop.set()
+            self._gz_worker.join(timeout=0.5)
+
     def _tick(self) -> None:
         now = self.get_clock().now()
         now_s = now.nanoseconds * 1e-9
-        if self.start_s is None:
-            self.start_s = now_s
-        sample = self.route.sample(now_s - self.start_s)
+        if self.move_gazebo_model:
+            self._update_world_to_odom()
+        sample = self._route_sample(now_s)
+        pose_x, pose_y, pose_yaw = self._target_in_odom_frame(sample)
 
         target = PoseStamped()
         target.header.stamp = now.to_msg()
         target.header.frame_id = "odom"
-        target.pose.position.x = float(sample.x_m)
-        target.pose.position.y = float(sample.y_m)
+        target.pose.position.x = float(pose_x)
+        target.pose.position.y = float(pose_y)
         target.pose.position.z = 0.0
-        qx, qy, qz, qw = _yaw_to_quaternion(sample.yaw_rad)
+        qx, qy, qz, qw = _yaw_to_quaternion(pose_yaw)
         target.pose.orientation.x = qx
         target.pose.orientation.y = qy
         target.pose.orientation.z = qz
@@ -151,7 +440,11 @@ class FollowTargetSim(Node):
         if anchors is None:
             return
 
-        rx, ry, ryaw = self.robot_pose
+        true_robot = self._gz_true_robot_pose
+        if true_robot is not None:
+            rx, ry, ryaw = true_robot
+        else:
+            rx, ry, ryaw = self.robot_pose
         tx, ty = world_to_base(
             sample.x_m, sample.y_m, rx, ry, ryaw
         )
@@ -185,6 +478,7 @@ def main(args=None) -> None:
         pass
     finally:
         if node is not None:
+            node.shutdown()
             node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

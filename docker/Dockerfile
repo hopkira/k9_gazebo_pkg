@@ -60,6 +60,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ros-${ROS_DISTRO}-navigation2 \
       ros-${ROS_DISTRO}-nav2-bringup \
       ros-${ROS_DISTRO}-nav2-msgs \
+      ros-${ROS_DISTRO}-nav2-collision-monitor \
+      ros-${ROS_DISTRO}-twist-mux \
       ros-${ROS_DISTRO}-lifecycle-msgs \
       ros-${ROS_DISTRO}-spatio-temporal-voxel-layer \
       ros-${ROS_DISTRO}-py-trees \
