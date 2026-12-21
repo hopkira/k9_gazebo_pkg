@@ -16,6 +16,8 @@ also works on ROS 2 Jazzy (Gazebo Harmonic).
 | `tools/nav_overlay.py` | Dotted-key YAML overlay merging helpers. |
 | `tools/nav_eval.py` | Starts the headless simulation, waits for clock/odom, starts `k9_ros2_nav` with the overlay, sends one `NavigateToPose` goal, records metrics to `result.json`, and shuts both launches down. |
 | `tools/nav_sweep.py` | Runs a grid of scenario axes × parameter tunings, one isolated process per run, and writes `summary.md`, `summary.json` and `summary.csv`. |
+| `tools/follow_scenario.py` | Pure first-step follow-me route, right-hand heel geometry, world-to-base transform and synthetic five-anchor UWB range maths. |
+| `tools/follow_target_sim.py` | ROS 2 simulated moving target: publishes `/k9/follow/target_pose` in `odom` and `/k9/uwb/ranges` using the real `uwb_*_link` TF positions. |
 | `config/sweep_doorway.yaml` | Default sweep: door widths `0.70/0.80/0.90 m` × four tunings (recommended, compact costmap, slower/shorter lookahead, compact+slow). |
 | `config/sim_scan_overlay.yaml` | Base overlay applied to every tuning: ignores LD06 returns below `0.35 m` so simulated/real head and control-panel self-returns do not poison the costmaps. |
 | `launch/sim_nav.launch.py` | Manual/interactive bring-up of the simulation plus Nav2 with an optional overlay. |
@@ -103,6 +105,45 @@ simulated LD06 sees the robot's own head at ~0.27 m; `sim_scan_overlay.yaml`
 sets `obstacle_layer.scan.obstacle_min_range: 0.35` in both costmaps so those
 near-field self-returns (and the larger real head/control-panel shadow) do not
 become phantom obstacles.
+
+## Follow-me first-step target simulator
+
+This is the first simulation hook for the follow-me capability. It is not a
+Gazebo person model yet; it provides a repeatable moving target and synthetic
+UWB observations so the executive tree, heel geometry and `uwb_position_node`
+can be developed before LD06/OAK-D tracking is connected.
+
+`follow_scenario.py` defines a 17 second route: wait at 0.70 m, walk forward at
+0.15 m/s to 1.90 m, pause, turn right through 90 degrees, walk 0.50 m and stop.
+The same module computes the right-hand heel pose and exact fixed-height UWB
+ranges from anchor positions in `base_link`.
+
+Generate a 2.4 m wide corridor with an 80 cm doorway at 4 m for the route:
+
+```bash
+python3 tools/doorway_world.py --out /tmp/follow_world.sdf \
+  --corridor-width 2.4 --door-x 4.0 --goal-depth 1.4
+```
+
+With the usual simulation and a sensor TF tree running:
+
+```bash
+ros2 run k9_nav_tuning follow_target_sim.py --ros-args \
+  -p use_sim_time:=true -p range_sigma_m:=0.03 -p seed:=7
+```
+
+The node publishes:
+
+- `/k9/follow/target_pose` (`geometry_msgs/PoseStamped`, `odom`): ground-truth
+  person position and heading; consumed by the follow-me executive.
+- `/k9/uwb/ranges` (`k9_interfaces_pkg/UwbRanges`): blocks compatible with
+  `k9_tracker_pkg/uwb_position_node`; ranges use the actual `uwb_head_link`,
+  `uwb_fr_link`, `uwb_fl_link`, `uwb_rr_link` and `uwb_rl_link` TF positions.
+
+The target route and heel offsets are deliberately slow and in open corridor
+space while the follow controller is commissioned. Narrow-door single-file
+behaviour, the LD06 leg tracker, OAK-D person confirmation, target loss and
+moving obstacles are the next stages.
 
 ## Writing a sweep spec
 

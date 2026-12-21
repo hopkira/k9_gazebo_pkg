@@ -47,14 +47,36 @@ The tuning sweep's `k9_ros2_nav` checkout must be a branch that includes the
 optional `params_file` / `use_sim_time` overlay support in
 `launch/navigation.launch.py`.
 
+## Behaviour-tree runtime
+
+The same image also installs `ros-${ROS_DISTRO}-py-trees`,
+`ros-${ROS_DISTRO}-py-trees-ros` and
+`ros-${ROS_DISTRO}-py-trees-ros-interfaces`, and builds `k9_interfaces_pkg`
+and `k9_bt_pkg` alongside the simulator. This gives the executive tree the
+same Python BT runtime on Jazzy and Lyrical without adding another host-side
+environment.
+
+Inside the built image:
+
+```bash
+docker run --rm --entrypoint bash k9-sim:lyrical -lc '\
+  source /opt/ros/lyrical/setup.bash && source /ws/install/setup.bash && \
+  python3 -c "import py_trees, py_trees_ros, k9_bt_pkg.follow_logic"'
+```
+
+The BT execution stack is a runtime/tooling dependency only; it does not alter
+navigation defaults or publish motion commands by itself.
+
 ## Build context
 
 The Dockerfile is built from a colcon workspace root (`.`) that contains:
 
 ```text
-src/k9_gazebo_pkg/   # this repo: k9_description + k9_robot_bringup
-src/k9_driver_pkg/   # urdf/k9_ros2_control.xacro included by k9.urdf.xacro
-src/k9_ros2_nav/     # installed LD06 + OAK-D floor-filter launches
+src/k9_gazebo_pkg/      # this repo: k9_description + k9_robot_bringup
+src/k9_driver_pkg/      # urdf/k9_ros2_control.xacro included by k9.urdf.xacro
+src/k9_ros2_nav/        # installed LD06 + OAK-D floor-filter launches
+src/k9_interfaces_pkg/  # messages/actions for the executive BT
+src/k9_bt_pkg/          # K9 executive behaviour tree
 ```
 
 The full robot description lives in this repo under
@@ -85,6 +107,8 @@ Repeat with `ROS_DISTRO=jazzy` for Harmonic.
 
 - `Dockerfile` – distro-parameterised build of the sim + Nav2 tuning closure.
 - `run_sim_ci.sh` – entrypoint: static tests, headless launch, smoke test,
-  process-group cleanup and launch-log dump on failure.
+  process-group cleanup and launch-log dump on failure. If the workspace's
+  `k9_bt_pkg` contains `test/test_follow_logic.py`, it also runs the offline
+  executive follow-me unit tests.
 - `run_nav_tuning.sh` – entrypoint: static tools tests and Nav2 doorway sweep.
 - `sim_smoke.py` – live assertions over ROS topics and controllers.

@@ -21,6 +21,28 @@ export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
 echo "== ROS 2 ${ROS_DISTRO}: static model/SDF contract tests =="
 (cd /ws/src/k9_gazebo_pkg && python3 -m unittest discover -s tests -v)
 
+echo "== ROS 2 ${ROS_DISTRO}: behaviour-tree runtime =="
+python3 - <<'PY'
+import py_trees
+import py_trees_ros
+from k9_bt_pkg.k9_blackboard import K9Blackboard
+print(f"py_trees={getattr(py_trees.version, '__version__', 'unknown')} "
+      f"blackboard_keys={K9Blackboard().field_count}")
+PY
+
+if [ -f /ws/src/k9_bt_pkg/test/test_follow_logic.py ]; then
+  echo "== ROS 2 ${ROS_DISTRO}: follow-me executive tests =="
+  (cd /ws/src/k9_bt_pkg && python3 test/test_follow_logic.py)
+fi
+
+if [ -f /ws/src/k9_bt_pkg/k9_bt_pkg/follow_behaviours.py ]; then
+  python3 - <<'PY'
+import k9_bt_pkg.follow_behaviours  # noqa: F401
+import k9_bt_pkg.k9_bt  # noqa: F401
+print("behaviour-tree modules import OK")
+PY
+fi
+
 LOG=/tmp/k9_sim_launch.log
 : > "${LOG}"
 

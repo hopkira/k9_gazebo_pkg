@@ -17,6 +17,9 @@
 #                        navigation launch and tuning configs. It must include
 #                        the optional params_file/use_sim_time launch support
 #                        for the tuning sweep.
+#   src/k9_interfaces_pkg - ROS messages/actions used by the executive BT.
+#   src/k9_bt_pkg      - K9 executive behaviour tree (py_trees_ros), built to
+#                        check the same runtime used by the robot.
 #
 # See docker/README.md for local usage, the simulation matrix workflow in
 # .github/workflows/sim-distro-matrix.yml and the Nav2 doorway sweep workflow
@@ -59,6 +62,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ros-${ROS_DISTRO}-nav2-msgs \
       ros-${ROS_DISTRO}-lifecycle-msgs \
       ros-${ROS_DISTRO}-spatio-temporal-voxel-layer \
+      ros-${ROS_DISTRO}-py-trees \
+      ros-${ROS_DISTRO}-py-trees-ros \
+      ros-${ROS_DISTRO}-py-trees-ros-interfaces \
       ros-${ROS_DISTRO}-ament-cmake-pytest \
       python3-colcon-common-extensions \
       python3-numpy \
@@ -76,16 +82,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /ws
 COPY src /ws/src
 
-# Build the simulation closure plus the nav-tuning tools. k9_robot_bringup's
-# exec_depends pull in k9_ros2_nav and k9_description; k9_drive_pkg is named
-# explicitly for its URDF macro. Building the driver also verifies its C++
-# ros2_control plugin compiles against the target distro's hardware_interface.
-# The same image serves both the simulation smoke test (default entrypoint) and
-# the Nav2 doorway tuning sweep (override entrypoint to run_nav_tuning.sh).
+# Build the simulation closure, nav-tuning tools and the executive BT.
+# k9_robot_bringup's exec_depends pull in k9_ros2_nav and k9_description;
+# k9_drive_pkg is named explicitly for its URDF macro. k9_bt_pkg pulls in
+# k9_interfaces_pkg and the py_trees_ros runtime. Building the driver also
+# verifies its C++ ros2_control plugin compiles against the target distro's
+# hardware_interface. The same image serves both the simulation smoke test
+# (default entrypoint) and the Nav2 doorway tuning sweep (override entrypoint
+# to run_nav_tuning.sh).
 RUN bash -c "source /opt/ros/${ROS_DISTRO}/setup.sh \
     && command -v gz \
     && colcon build --symlink-install \
-         --packages-up-to k9_robot_bringup k9_drive_pkg k9_nav_tuning" \
+         --packages-up-to k9_robot_bringup k9_drive_pkg k9_nav_tuning k9_bt_pkg" \
     && rm -rf /ws/log
 
 ENTRYPOINT ["/ws/src/k9_gazebo_pkg/docker/run_sim_ci.sh"]

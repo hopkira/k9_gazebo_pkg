@@ -13,6 +13,7 @@ install(
     tools/nav_eval.py
     tools/nav_sweep.py
     tools/doorway_world.py
+    tools/follow_target_sim.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -20,6 +21,7 @@ install(
   FILES
     tools/nav_geometry.py
     tools/nav_overlay.py
+    tools/follow_scenario.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -33,6 +35,9 @@ install(
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_nav_tools test/test_nav_tools.py
+    TIMEOUT 60
+  )
+  ament_add_pytest_test(test_follow_scenario test/test_follow_scenario.py
     TIMEOUT 60
   )
 endif()

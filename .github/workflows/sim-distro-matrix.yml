@@ -24,6 +24,14 @@ on:
         description: 'k9_ros2_nav git ref (default: main)'
         required: false
         default: main
+      k9_interfaces_ref:
+        description: 'k9_interfaces_pkg git ref (default: main)'
+        required: false
+        default: main
+      k9_bt_ref:
+        description: 'k9_bt_pkg git ref (default: main)'
+        required: false
+        default: main
 
 permissions:
   contents: read
@@ -58,6 +66,12 @@ jobs:
           git clone --depth 1 \
             --branch "${{ github.event.inputs.k9_ros2_nav_ref || 'main' }}" \
             https://github.com/hopkira/k9_ros2_nav.git src/k9_ros2_nav
+          git clone --depth 1 \
+            --branch "${{ github.event.inputs.k9_interfaces_ref || 'main' }}" \
+            https://github.com/hopkira/k9_interfaces_pkg.git src/k9_interfaces_pkg
+          git clone --depth 1 \
+            --branch "${{ github.event.inputs.k9_bt_ref || 'main' }}" \
+            https://github.com/hopkira/k9_bt_pkg.git src/k9_bt_pkg
           ls -la src
 
       - name: Build simulation image (${{ matrix.ros_distro }})
