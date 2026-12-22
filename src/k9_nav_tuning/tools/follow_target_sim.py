@@ -2,9 +2,10 @@
 """Simulated moving follow-me target with synthetic five-anchor UWB ranges.
 
 Publishes:
-  /k9/follow/target_pose  geometry_msgs/PoseStamped in odom (ground truth)
   /k9/uwb/ranges          k9_interfaces_pkg/UwbRanges, compatible with
                           k9_tracker_pkg/uwb_position_node
+  /k9/follow/target_pose  optional geometry_msgs/PoseStamped in odom
+                          (ground truth; disabled by the follow launch)
 
 The target follows DEFAULT_ROUTE from follow_scenario.py. The ranges use the
 real uwb_*_link TF positions from the robot description, so the existing UWB
@@ -36,6 +37,7 @@ from follow_scenario import (
     synthetic_ranges,
     world_to_base,
 )
+from uwb_sim_model import SurveyUwbSimulator, right_pocket_tag
 
 
 def _yaw_to_quaternion(yaw: float):
@@ -61,9 +63,13 @@ class FollowTargetSim(Node):
         super().__init__("follow_target_sim")
 
         self.declare_parameter("rate_hz", 10.0)
+        self.declare_parameter("uwb_rate_hz", 5.0)
+        self.declare_parameter("publish_target_pose", True)
         self.declare_parameter("route_name", "open_room")
+        self.declare_parameter("uwb_model", "survey_006")
         self.declare_parameter("range_sigma_m", 0.03)
         self.declare_parameter("tag_height_m", 0.65)
+        self.declare_parameter("right_pocket_offset_m", 0.20)
         self.declare_parameter("max_range_m", 12.0)
         self.declare_parameter("seed", 7)
         self.declare_parameter("auto_start", True)
@@ -76,26 +82,54 @@ class FollowTargetSim(Node):
         rate_hz = float(self.get_parameter("rate_hz").value)
         if not math.isfinite(rate_hz) or rate_hz <= 0.0:
             raise ValueError("rate_hz must be finite and positive")
+        uwb_rate_hz = float(self.get_parameter("uwb_rate_hz").value)
+        if not math.isfinite(uwb_rate_hz) or uwb_rate_hz <= 0.0:
+            raise ValueError("uwb_rate_hz must be finite and positive")
+        self.uwb_model = str(
+            self.get_parameter("uwb_model").value
+        ).strip().lower() or "survey_006"
+        if self.uwb_model not in ("survey_006", "gaussian"):
+            raise ValueError(
+                "uwb_model must be 'survey_006' or 'gaussian'"
+            )
         self.range_sigma_m = float(
             self.get_parameter("range_sigma_m").value
         )
         self.tag_height_m = float(
             self.get_parameter("tag_height_m").value
         )
+        self.right_pocket_offset_m = float(
+            self.get_parameter("right_pocket_offset_m").value
+        )
         self.max_range_m = float(
             self.get_parameter("max_range_m").value
         )
         self.rng = random.Random(int(self.get_parameter("seed").value))
+        seed = int(self.get_parameter("seed").value)
         if not math.isfinite(self.range_sigma_m) or self.range_sigma_m < 0.0:
             raise ValueError("range_sigma_m must be finite and non-negative")
         if not math.isfinite(self.tag_height_m):
             raise ValueError("tag_height_m must be finite")
+        if not math.isfinite(self.right_pocket_offset_m):
+            raise ValueError("right_pocket_offset_m must be finite")
         if not math.isfinite(self.max_range_m) or self.max_range_m <= 0.0:
             raise ValueError("max_range_m must be finite and positive")
+        self.uwb_sim = (
+            SurveyUwbSimulator(
+                seed=seed,
+                tag_height_m=self.tag_height_m,
+                max_range_m=self.max_range_m,
+                right_pocket_offset_m=self.right_pocket_offset_m,
+            )
+            if self.uwb_model == "survey_006" else None
+        )
 
         self.route_name = str(
             self.get_parameter("route_name").value
         ).strip() or "open_room"
+        self.publish_target_pose = bool(
+            self.get_parameter("publish_target_pose").value
+        )
         self.route = route_for_name(self.route_name)
         self.started = bool(self.get_parameter("auto_start").value)
         self.start_s = None
@@ -185,13 +219,20 @@ class FollowTargetSim(Node):
             Bool, "/k9/follow/start", self._on_start, 10
         )
         self.timer = self.create_timer(1.0 / rate_hz, self._tick)
+        self.uwb_timer = self.create_timer(
+            1.0 / uwb_rate_hz, self._tick_uwb
+        )
         if self.move_gazebo_model:
             self.gazebo_pose_timer = self.create_timer(
                 1.0 / self.gazebo_pose_rate_hz, self._tick_gazebo_pose
             )
         self.get_logger().info(
-            "follow_target_sim ready: /k9/follow/target_pose and "
-            "/k9/uwb/ranges"
+            "follow_target_sim ready: "
+            + (
+                "/k9/follow/target_pose and "
+                if self.publish_target_pose else ""
+            )
+            + f"/k9/uwb/ranges ({self.uwb_model} at {uwb_rate_hz:.1f} Hz)"
             + (
                 f"; moving Gazebo model {self.gazebo_model!r}"
                 if self.move_gazebo_model else ""
@@ -419,6 +460,8 @@ class FollowTargetSim(Node):
         if self.move_gazebo_model:
             self._update_world_to_odom()
         sample = self._route_sample(now_s)
+        if not self.publish_target_pose:
+            return
         pose_x, pose_y, pose_yaw = self._target_in_odom_frame(sample)
 
         target = PoseStamped()
@@ -434,12 +477,19 @@ class FollowTargetSim(Node):
         target.pose.orientation.w = qw
         self.target_pub.publish(target)
 
+    def _tick_uwb(self) -> None:
         if self.robot_pose is None:
+            self.get_logger().warning(
+                "waiting for /odom before publishing /k9/uwb/ranges",
+                throttle_duration_sec=5.0,
+            )
             return
         anchors = self._anchor_positions_base()
         if anchors is None:
             return
-
+        now = self.get_clock().now()
+        now_s = now.nanoseconds * 1e-9
+        sample = self._route_sample(now_s)
         true_robot = self._gz_true_robot_pose
         if true_robot is not None:
             rx, ry, ryaw = true_robot
@@ -448,17 +498,27 @@ class FollowTargetSim(Node):
         tx, ty = world_to_base(
             sample.x_m, sample.y_m, rx, ry, ryaw
         )
-        ranges = synthetic_ranges(
-            tx,
-            ty,
-            anchors,
-            tag_height_m=self.tag_height_m,
-            sigma_m=self.range_sigma_m,
-            rng=self.rng,
-            max_range_m=self.max_range_m,
-        )
+        rel_yaw = normalise_angle(sample.yaw_rad - ryaw)
+        if self.uwb_sim is not None:
+            ranges = self.uwb_sim.sample(
+                now_s, tx, ty, rel_yaw, anchors
+            )
+        else:
+            tag_x, tag_y = right_pocket_tag(
+                tx, ty, rel_yaw,
+                right_offset_m=self.right_pocket_offset_m,
+            )
+            ranges = synthetic_ranges(
+                tag_x,
+                tag_y,
+                anchors,
+                tag_height_m=self.tag_height_m,
+                sigma_m=self.range_sigma_m,
+                rng=self.rng,
+                max_range_m=self.max_range_m,
+            )
         msg = UwbRanges()
-        msg.header.stamp = target.header.stamp
+        msg.header.stamp = now.to_msg()
         msg.header.frame_id = "base_link"
         msg.block_index = self.block_index
         msg.sync_epoch = int(self.sync_epoch)

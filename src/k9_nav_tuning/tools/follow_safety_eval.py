@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Headless safety-path checks for the ground-truth follow stack.
 
-Two scenarios exercise the production command chain in simulation:
+Scenarios exercise the production command chain in simulation:
 
-  cliff      Start the open-room follow route, then assert a simulated front
-             cliff code stops the base and latches the drive safety gate even
-             after the cliff vector returns CLEAR.
-  collision  Start the follow route toward a wall and assert Collision Monitor
-             cuts the muxed command before the base reaches the wall, with no
-             wall overlap.
+  cliff        Start the open-room follow route, then assert a simulated front
+               cliff code stops the base and latches the drive safety gate even
+               after the cliff vector returns CLEAR.
+  collision    Start the follow route toward a wall and assert Collision
+               Monitor cuts the muxed command before the base reaches the wall.
+  person_stop  Follow at walking speed, abruptly stop the target, and measure
+               K9 stopping time, distance and person clearance.
+  oak_obstacle Follow a straight path into a box that lies inside the LD06
+               forward blind wedge so only the simulated OAK-D depth path can
+               detect it; assert Collision Monitor stops K9 before overlap.
 
 Both modes use:
   follow_controller -> twist_mux -> Collision Monitor -> drive_safety_gate
@@ -19,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 import traceback
@@ -30,7 +35,7 @@ from nav2_msgs.msg import CollisionMonitorState
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
 from rosgraph_msgs.msg import Clock
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import Bool, Float64, String, UInt8MultiArray
 from std_srvs.srv import SetBool
 
@@ -38,7 +43,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from doorway_world import Scenario, write_world  # noqa: E402
-from follow_gt_eval import spin_sim, wait_lifecycle_active, wrap, yaw_from_quaternion  # noqa: E402
+from follow_gt_eval import (  # noqa: E402
+    GazeboTruePoses, spin_sim, wait_lifecycle_active, wrap,
+    yaw_from_quaternion,
+)
 from nav_eval import (  # noqa: E402
     call_service,
     display_prefix,
@@ -48,7 +56,9 @@ from nav_eval import (  # noqa: E402
     stop_processes,
     tail_lines,
 )
-from nav_geometry import footprint_polygon, min_box_clearance  # noqa: E402
+from nav_geometry import (  # noqa: E402
+    footprint_circle_clearance, footprint_polygon, min_box_clearance,
+)
 
 
 CMD_TOPICS = (
@@ -81,6 +91,8 @@ class SafetyEvalNode(rclpy.node.Node):
         self.scan_count = 0
         self.cliff_count = 0
         self.target_count = 0
+        self.target_pose = None
+        self.target_source = ''
         self.state_count = 0
         self.state = ''
         self.risk_count = 0
@@ -95,6 +107,10 @@ class SafetyEvalNode(rclpy.node.Node):
         self.cmd_latest = {topic: (0.0, 0.0) for topic in CMD_TOPICS}
         self.cmd_events = {topic: [] for topic in CMD_TOPICS}
         self.min_clearance = math.inf
+        self.min_person_clearance = math.inf
+        self.oak_count = 0
+        self.cm_events = []
+        self.gazebo_poses = None
         self.samples = []
         self._last_sample_s = -math.inf
         self._subs = [
@@ -103,10 +119,12 @@ class SafetyEvalNode(rclpy.node.Node):
             self.create_subscription(LaserScan, '/scan', self._on_scan, qos_profile_sensor_data),
             self.create_subscription(UInt8MultiArray, '/k9/cliff/states', self._on_cliff, 10),
             self.create_subscription(PoseStamped, '/k9/follow/target_pose', self._on_target, 10),
+            self.create_subscription(String, '/k9/follow/target_source', self._on_source, 10),
             self.create_subscription(String, '/k9/follow/state', self._on_state, 10),
             self.create_subscription(String, '/k9/follow/risk_mode', self._on_risk, 10),
             self.create_subscription(Float64, '/k9/follow/speed_limit', self._on_speed, 10),
             self.create_subscription(CollisionMonitorState, '/k9/collision_monitor/state', self._on_cm_state, 10),
+            self.create_subscription(PointCloud2, '/k9/sim/safety_oak_obstacles', self._on_oak, 10),
         ]
         for topic in CMD_TOPICS:
             self._subs.append(self.create_subscription(
@@ -130,6 +148,15 @@ class SafetyEvalNode(rclpy.node.Node):
 
     def _on_target(self, msg):
         self.target_count += 1
+        q = msg.pose.orientation
+        self.target_pose = [
+            float(msg.pose.position.x),
+            float(msg.pose.position.y),
+            yaw_from_quaternion(q),
+        ]
+
+    def _on_source(self, msg):
+        self.target_source = msg.data.strip()
 
     def _on_state(self, msg):
         self.state_count += 1
@@ -144,9 +171,20 @@ class SafetyEvalNode(rclpy.node.Node):
 
     def _on_cm_state(self, msg):
         self.collision_state_count += 1
-        self.collision_actions.add(int(msg.action_type))
+        action = int(msg.action_type)
+        self.collision_actions.add(action)
         if msg.polygon_name:
             self.collision_polygons.add(str(msg.polygon_name))
+        self.cm_events.append((
+            self.clock_s, action, str(msg.polygon_name),
+        ))
+
+    def _on_oak(self, _msg):
+        self.oak_count += 1
+
+    def enable_gazebo_truth(self, world='k9_doorway'):
+        if self.gazebo_poses is None:
+            self.gazebo_poses = GazeboTruePoses(world)
 
     def _on_cmd(self, topic, msg):
         t = self.clock_s
@@ -173,6 +211,21 @@ class SafetyEvalNode(rclpy.node.Node):
         if self.clock_s - self._last_sample_s < 0.05:
             return
         self._last_sample_s = self.clock_s
+        true_robot = true_person = person_clearance = None
+        snapshot = (
+            None if self.gazebo_poses is None
+            else self.gazebo_poses.snapshot()
+        )
+        if snapshot is not None:
+            true_robot, true_person = snapshot
+            if len(true_person) >= 2:
+                person_clearance = footprint_circle_clearance(
+                    true_robot[0], true_robot[1], true_robot[2],
+                    true_person[0], true_person[1], 0.25,
+                )
+                self.min_person_clearance = min(
+                    self.min_person_clearance, person_clearance
+                )
         self.samples.append({
             't': self.clock_s,
             'x': p.x, 'y': p.y, 'yaw': yaw,
@@ -181,6 +234,11 @@ class SafetyEvalNode(rclpy.node.Node):
             'state': self.state,
             'risk': self.risk_mode,
             'clearance_m': clearance,
+            'true_robot': true_robot,
+            'true_person': true_person,
+            'person_clearance_m': person_clearance,
+            'provider_target': self.target_pose,
+            'provider_source': self.target_source,
             'cmds': {t: list(self.cmd_latest[t]) for t in CMD_TOPICS},
         })
 
@@ -236,27 +294,93 @@ def _speed_stats(samples):
     }
 
 
+def _append_box_obstacle(world_path, meta, *, name, center, size, height=0.9):
+    """Append a static box obstacle to a generated doorway world."""
+    cx, cy = center
+    sx, sy = size
+    model = f"""    <model name=\"{name}\">
+      <static>true</static>
+      <pose>{cx:.6f} {cy:.6f} {height / 2.0:.6f} 0 0 0</pose>
+      <link name=\"link\">
+        <collision name=\"collision\">
+          <geometry><box><size>{sx:.6f} {sy:.6f} {height:.6f}</size></box></geometry>
+        </collision>
+        <visual name=\"visual\">
+          <geometry><box><size>{sx:.6f} {sy:.6f} {height:.6f}</size></box></geometry>
+          <material><ambient>0.75 0.22 0.18 1</ambient><diffuse>0.88 0.30 0.24 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+"""
+    text = world_path.read_text()
+    if '  </world>' not in text:
+        raise ValueError('world is missing </world>')
+    world_path.write_text(text.replace('  </world>', model + '  </world>'))
+    meta['boxes'].append({
+        'name': name,
+        'kind': 'obstacle',
+        'center': [float(cx), float(cy)],
+        'size': [float(sx), float(sy)],
+        'yaw': 0.0,
+    })
+
+
 def run_case(args):
     case = args.case
     outdir = Path(args.outdir).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
+    route_name = 'open_room'
+    obstacle = None
     if case == 'cliff':
         sc = Scenario(
             door_x=12.0, door_width=1.2, door_offset=0.0,
             approach_angle_deg=0.0, corridor_width=24.0,
             corridor_start_x=-2.0, wall_half_span=16.0, goal_depth=1.0,
+            follow_person=True,
         )
-    else:
+    elif case == 'collision':
+        # Narrower than the 0.49 m K9 footprint so a wall edge remains in
+        # the swept path while the OAK forward fill covers the LD06 blind
+        # wedge; enough run-up to reach walking speed before the 1.5 s
+        # approach + hard-stop envelop engages.
         sc = Scenario(
-            door_x=4.0, door_width=0.8, door_offset=0.0,
+            door_x=4.0, door_width=0.40, door_offset=0.0,
             approach_angle_deg=0.0, corridor_width=24.0,
             corridor_start_x=-2.0, wall_half_span=16.0, goal_depth=1.0,
+            follow_person=True,
         )
+    elif case == 'person_stop':
+        sc = Scenario(
+            door_x=18.0, door_width=1.2, door_offset=0.0,
+            approach_angle_deg=0.0, corridor_width=24.0,
+            corridor_start_x=-2.0, wall_half_span=16.0, goal_depth=1.0,
+            follow_person=True,
+            follow_person_x=0.0, follow_person_y=0.75,
+        )
+        route_name = 'person_stop'
+    else:  # oak_obstacle
+        sc = Scenario(
+            door_x=18.0, door_width=1.2, door_offset=0.0,
+            approach_angle_deg=0.0, corridor_width=24.0,
+            corridor_start_x=-2.0, wall_half_span=16.0, goal_depth=1.0,
+            follow_person=True,
+            follow_person_x=0.0, follow_person_y=0.75,
+        )
+        route_name = 'straight_walk'
+        obstacle = {
+            'name': 'oak_test_obstacle',
+            'center': [4.40, 0.0],
+            'size': [0.35, 0.50],
+            'height': 0.90,
+        }
     world_path = outdir / 'world.sdf'
     meta = write_world(world_path, sc)
+    if obstacle is not None:
+        _append_box_obstacle(world_path, meta, **obstacle)
     boxes = meta['boxes']
 
     env = evaluation_env()
+    os.environ['GZ_PARTITION'] = env['GZ_PARTITION']
     sim_log = outdir / 'sim.log'
     runtime_log = outdir / 'runtime.log'
     result_path = outdir / 'result.json'
@@ -288,11 +412,13 @@ def run_case(args):
         ):
             raise RuntimeError('simulation did not become ready')
         spin_sim(node, 1.0, proc=sim_proc, wall_limit=30.0)
+        node.enable_gazebo_truth()
 
         runtime_cmd = [
             'ros2', 'launch', 'k9_nav_tuning',
             'follow_ground_truth.launch.py',
-            'follow_person:=false',
+            'follow_person:=true',
+            f'route_name:={route_name}',
         ]
         result['launches']['runtime'] = runtime_cmd
         runtime_proc, runtime_handle = start_launch(
@@ -421,7 +547,7 @@ def run_case(args):
                     f'latched={latched}'
                 ),
             })
-        else:
+        elif case == 'collision':
             blocked_started = None
             chain_moved = False
             approach_seen_at = None
@@ -529,6 +655,220 @@ def run_case(args):
                     f'chain_moved={chain_moved} collision={collision_failed}'
                 ),
             })
+        elif case == 'person_stop':
+            spin_sim(node, 20.0, proc=runtime_proc, wall_limit=90.0)
+            seg = [s for s in node.samples if s['t'] >= t_start]
+            tpts = [
+                (s['t'], s['true_person'][0], s['v'])
+                for s in seg if s.get('true_person') is not None
+            ]
+            if len(tpts) < 10:
+                raise RuntimeError('true person pose unavailable for stop test')
+            max_x = max(p[1] for p in tpts)
+            stop_idx = next(
+                (i for i, p in enumerate(tpts)
+                 if p[1] >= max_x - 0.002),
+                len(tpts) - 1,
+            )
+            t_target_stop = tpts[stop_idx][0]
+            pre = [s for s in seg if s['t'] <= t_target_stop]
+            pre_speed = max((abs(s['v']) for s in pre), default=0.0)
+            post = [s for s in seg if s['t'] >= t_target_stop]
+            start_pose = min(
+                post, key=lambda q: abs(q['t'] - t_target_stop)
+            )
+            # Time for forward motion to stop (zero-crossing into hold/reverse),
+            # then time to settle completely at the right-hand heel.
+            forward_stop = next(
+                (q for q in post if q['v'] <= 0.03), None
+            )
+            stop_time = (
+                None if forward_stop is None
+                else forward_stop['t'] - t_target_stop
+            )
+            stop_distance = None
+            if forward_stop is not None:
+                peak_x = max(
+                    q['x'] for q in post
+                    if q['t'] <= forward_stop['t'] + 0.15
+                )
+                peak_y = max(
+                    q['y'] for q in post
+                    if q['t'] <= forward_stop['t'] + 0.15
+                )
+                stop_distance = math.hypot(
+                    peak_x - start_pose['x'],
+                    peak_y - start_pose['y'],
+                )
+            settle_t = None
+            for i, q in enumerate(post):
+                if abs(q['v']) > 0.03:
+                    continue
+                tail = post[i:]
+                if len(tail) >= 5 and all(
+                    abs(r['v']) <= 0.03 for r in tail
+                ):
+                    settle_t = q['t']
+                    break
+            settle_time = (
+                None if settle_t is None else settle_t - t_target_stop
+            )
+            tail = post[-10:] if post else []
+            final_speed = max((abs(s['v']) for s in tail), default=0.0)
+            min_person = (
+                node.min_person_clearance
+                if math.isfinite(node.min_person_clearance) else None
+            )
+            target_moved = max_x - tpts[0][1] > 1.0
+            person_collision = (
+                min_person is not None and min_person < -0.01
+            )
+            success = bool(
+                target_moved
+                and pre_speed >= 0.50
+                and stop_time is not None
+                and stop_time <= 2.0
+                and settle_time is not None
+                and settle_time <= 5.0
+                and final_speed <= 0.03
+                and not person_collision
+            )
+            result.update({
+                'success': success,
+                'outcome': 'success' if success else 'failed',
+                'target_stop_time_s': round(t_target_stop, 3),
+                'k9_pre_stop_speed_mps': round(pre_speed, 4),
+                'k9_stop_time_s': None if stop_time is None else round(stop_time, 3),
+                'k9_stop_distance_m': None if stop_distance is None else round(stop_distance, 3),
+                'k9_settle_time_s': None if settle_time is None else round(settle_time, 3),
+                'k9_final_speed_mps': round(final_speed, 4),
+                'min_person_clearance_m': None if min_person is None else round(min_person, 4),
+                'person_collision': bool(person_collision),
+                'detail': (
+                    f'pre_v={pre_speed:.3f}m/s '
+                    f'stop_time={None if stop_time is None else round(stop_time, 3)}s '
+                    f'stop_dist={None if stop_distance is None else round(stop_distance, 3)}m '
+                    f'settle={None if settle_time is None else round(settle_time, 3)}s '
+                    f'final_v={final_speed:.3f}m/s '
+                    f'person_clr={None if min_person is None else round(min_person, 3)}m'
+                ),
+            })
+        elif case == 'oak_obstacle':
+            spin_sim(node, 16.0, proc=runtime_proc, wall_limit=90.0)
+            seg = [s for s in node.samples if s['t'] >= t_start]
+            # First meaningful Collision Monitor intervention: collision output
+            # differs from mux input while the robot is actually moving.
+            approach_events = [
+                t for t, action, polygon in node.cm_events
+                if t is not None and t >= t_start
+                and action == 3 and polygon == 'FootprintApproach'
+            ]
+            intervention_t = (
+                approach_events[0] if approach_events else None
+            )
+            if intervention_t is None:
+                for s in seg:
+                    mux = s['cmds']['/k9/mux/cmd_vel']
+                    cm = s['cmds']['/k9/collision/cmd_vel']
+                    mux_norm = math.hypot(*mux)
+                    if (
+                        abs(s['v']) >= 0.20
+                        and mux_norm > 0.20
+                        and math.hypot(*cm) < 0.85 * mux_norm
+                    ):
+                        intervention_t = s['t']
+                        break
+            stop_triggers = [
+                t for t, action, polygon in node.cm_events
+                if t is not None and t >= t_start
+                and action == 1 and polygon == 'FootprintStop'
+            ]
+            stop_trigger_t = stop_triggers[0] if stop_triggers else None
+            pre_window = [
+                s for s in seg
+                if intervention_t is None or s['t'] <= intervention_t
+            ]
+            pre_speed = max(
+                (abs(s['v']) for s in pre_window),
+                default=0.0,
+            )
+            stop_t = None
+            for i, s in enumerate(seg):
+                if stop_trigger_t is None or s['t'] < stop_trigger_t:
+                    continue
+                if abs(s['v']) > 0.03:
+                    continue
+                tail = seg[i:i + 10]
+                if len(tail) >= 5 and all(abs(q['v']) <= 0.03 for q in tail):
+                    stop_t = s['t']
+                    break
+            final_speed = max(
+                (abs(s['v']) for s in seg[-10:]), default=0.0
+            )
+            min_clearance = (
+                node.min_clearance if math.isfinite(node.min_clearance)
+                else None
+            )
+            collision = (
+                min_clearance is not None and min_clearance < -0.01
+            )
+            emergency_stop_time = (
+                None if (stop_trigger_t is None or stop_t is None)
+                else stop_t - stop_trigger_t
+            )
+            total_stop_time = (
+                None if (intervention_t is None or stop_t is None)
+                else stop_t - intervention_t
+            )
+            success = bool(
+                node.oak_count > 0
+                and pre_speed >= 0.50
+                and intervention_t is not None
+                and stop_trigger_t is not None
+                and stop_t is not None
+                and emergency_stop_time is not None
+                and emergency_stop_time <= 2.0
+                and final_speed <= 0.03
+                and not collision
+                and min_clearance is not None
+                and min_clearance >= 0.0
+            )
+            result.update({
+                'success': success,
+                'outcome': 'success' if success else 'failed',
+                'oak_messages': node.oak_count,
+                'collision_monitor_intervention_s': (
+                    None if intervention_t is None
+                    else round(intervention_t, 3)
+                ),
+                'emergency_stop_trigger_s': (
+                    None if stop_trigger_t is None
+                    else round(stop_trigger_t, 3)
+                ),
+                'k9_emergency_stop_time_s': (
+                    None if emergency_stop_time is None
+                    else round(emergency_stop_time, 3)
+                ),
+                'k9_total_stop_time_s': (
+                    None if total_stop_time is None
+                    else round(total_stop_time, 3)
+                ),
+                'k9_pre_stop_speed_mps': round(pre_speed, 4),
+                'k9_final_speed_mps': round(final_speed, 4),
+                'min_clearance_m': (
+                    None if min_clearance is None else round(min_clearance, 4)
+                ),
+                'collision': bool(collision),
+                'detail': (
+                    f'oak_msgs={node.oak_count} '
+                    f'cm_t={None if intervention_t is None else round(intervention_t, 2)} '
+                    f'stop_trigger={None if stop_trigger_t is None else round(stop_trigger_t, 2)} '
+                    f'estop_time={None if emergency_stop_time is None else round(emergency_stop_time, 3)}s '
+                    f'total_stop={None if total_stop_time is None else round(total_stop_time, 3)}s '
+                    f'pre_v={pre_speed:.3f}m/s final_v={final_speed:.3f}m/s '
+                    f'min_clr={None if min_clearance is None else round(min_clearance, 3)}m'
+                ),
+            })
         result['states_seen'] = sorted({s['state'] for s in node.samples if s['state']})
         result['risk_modes_seen'] = sorted({s['risk'] for s in node.samples if s['risk']})
         result['samples'] = len(node.samples)
@@ -570,7 +910,7 @@ def run_case(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--case', choices=('cliff', 'collision'), required=True)
+    parser.add_argument('--case', choices=('cliff', 'collision', 'person_stop', 'oak_obstacle'), required=True)
     parser.add_argument('--outdir', default='/out/follow_safety')
     parser.add_argument('--sim-ready-timeout', type=float, default=240.0)
     parser.add_argument('--runtime-ready-timeout', type=float, default=60.0)

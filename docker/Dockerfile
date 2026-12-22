@@ -70,6 +70,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ros-${ROS_DISTRO}-ament-cmake-pytest \
       python3-colcon-common-extensions \
       python3-numpy \
+      python3-scipy \
+      python3-serial \
       python3-yaml \
       python3-pytest \
       xvfb \
@@ -95,7 +97,7 @@ COPY src /ws/src
 RUN bash -c "source /opt/ros/${ROS_DISTRO}/setup.sh \
     && command -v gz \
     && colcon build --symlink-install \
-         --packages-up-to k9_robot_bringup k9_drive_pkg k9_nav_tuning k9_bt_pkg" \
+         --packages-up-to k9_robot_bringup k9_drive_pkg k9_nav_tuning k9_bt_pkg k9_tracker_pkg" \
     && rm -rf /ws/log
 
 ENTRYPOINT ["/ws/src/k9_gazebo_pkg/docker/run_sim_ci.sh"]

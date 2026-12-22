@@ -59,7 +59,9 @@ def generate_launch_description():
                     'collision_config': str(
                         nav_share / 'config' / 'drive_collision_sim.yaml'
                     ),
-                    'gate_startup_timeout_s': '6.0',
+                    'collision_scan_input_topic': '/k9/sim/safety_scan',
+                    'collision_scan_output_topic': '/k9/safety_scan',
+                    'gate_startup_timeout_s': '10.0',
                 }.items(),
             ),
         ]
@@ -102,6 +104,11 @@ def generate_launch_description():
                     LaunchConfiguration('self_return_range_m'),
                     value_type=float,
                 ),
+                'mask_follow_target': ParameterValue(
+                    LaunchConfiguration('follow_person'),
+                    value_type=bool,
+                ),
+                'target_mask_radius_m': 0.55,
             }],
         ),
         safety_ready,
@@ -119,8 +126,12 @@ def generate_launch_description():
             parameters=[runtime_params, {
                 'auto_start': False,
                 'rate_hz': 50.0,
+                'uwb_rate_hz': 5.0,
+                'publish_target_pose': False,
                 'route_name': LaunchConfiguration('route_name'),
+                'uwb_model': 'survey_006',
                 'range_sigma_m': 0.03,
+                'right_pocket_offset_m': 0.20,
                 'seed': 7,
                 'move_gazebo_model': ParameterValue(
                     LaunchConfiguration('follow_person'), value_type=bool
@@ -130,6 +141,20 @@ def generate_launch_description():
                 'gazebo_pose_timeout_ms': 100,
                 'gazebo_pose_rate_hz': 20.0,
             }],
+        ),
+        Node(
+            package='k9_tracker_pkg',
+            executable='uwb_position_node',
+            name='uwb_position_node',
+            output='screen',
+            parameters=[runtime_params],
+        ),
+        Node(
+            package='k9_ros2_nav',
+            executable='follow_target_provider',
+            name='follow_target_provider',
+            output='screen',
+            parameters=[runtime_params],
         ),
         Node(
             package='k9_nav_tuning',
@@ -149,6 +174,7 @@ def generate_launch_description():
                 # person does not leave a 5-10 cm stale goal between 20 Hz
                 # updates; the tree itself still ticks at its normal rate.
                 'follow_me.heel_publish_rate_hz': 50.0,
+                'follow_me.right_offset_m': 0.75,
             }],
         ),
         Node(
@@ -162,6 +188,13 @@ def generate_launch_description():
                 'open_clearance_m': 2.20,
                 'restricted_clearance_m': 1.60,
                 'open_confirm_s': 0.50,
+                'stationary_speed_mps': 0.30,
+                'target_velocity_tau_s': 0.20,
+                'goal_velocity_window_s': 0.15,
+                'goal_velocity_tau_s': 0.10,
+                'turn_safety_margin_m': 0.20,
+                'person_brake_clearance_m': 0.25,
+                'position_gain_s_inv': 2.2,
                 'self_min_range_m': ParameterValue(
                     LaunchConfiguration('self_return_range_m'),
                     value_type=float,

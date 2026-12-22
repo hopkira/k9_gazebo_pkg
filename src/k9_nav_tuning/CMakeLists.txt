@@ -27,6 +27,7 @@ install(
     tools/nav_geometry.py
     tools/nav_overlay.py
     tools/follow_scenario.py
+    tools/uwb_sim_model.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

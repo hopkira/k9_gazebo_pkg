@@ -3,6 +3,11 @@
   <xacro:arg name="description_share" default="$(find k9_description)"/>
   <xacro:arg name="controllers_file" default="$(find k9_description)/config/controllers.yaml"/>
   <xacro:arg name="sim" default="true"/>
+  <!-- Sim-only RGB-D RGB/depth resolution and rate; production description
+       keeps the full camera defaults unless explicitly overridden. -->
+  <xacro:arg name="oak_width" default="640"/>
+  <xacro:arg name="oak_height" default="400"/>
+  <xacro:arg name="oak_update_rate" default="30"/>
 
   <!-- Real hardware drive settings. Ignored in simulation. -->
   <xacro:arg name="drive_dry_run" default="false"/>
@@ -717,6 +722,9 @@
     oak_link="oakd_link"
     xyz="0.26 0 0.255"
     rpy="-0.0077 -0.1470 0"
+    width="$(arg oak_width)"
+    height="$(arg oak_height)"
+    update_rate="$(arg oak_update_rate)"
     gz_topic="/oak"
     frame_id="oakd_link"/>
 

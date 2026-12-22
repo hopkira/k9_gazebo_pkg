@@ -448,6 +448,67 @@ def _in_place_turn_route(
     return tuple(keys)
 
 
+
+def _straight_route(
+    *,
+    accel_mps2: float,
+    max_speed_mps: float,
+    cruise_s: float,
+    final_wait_s: float = 4.0,
+    wait_s: float = TARGET_ROUTE_WAIT_S,
+    start_x: float = 0.60,
+    start_y: float = 0.55,
+) -> tuple[Keyframe, ...]:
+    """Straight east walk with a smooth ramp and an abrupt stop at the end."""
+    x0, y0 = float(start_x), float(start_y)
+    rise_s = max_speed_mps / accel_mps2
+    rise_distance = 0.5 * accel_mps2 * rise_s * rise_s
+    moving_s = rise_s + cruise_s
+    end_x = x0 + rise_distance + max_speed_mps * cruise_s
+    keys = [
+        Keyframe(0.0, x0, y0, 0.0),
+        Keyframe(wait_s, x0, y0, 0.0),
+    ]
+    steps = max(1, int(math.ceil(moving_s / TARGET_ROUTE_KEYFRAME_DT_S)))
+    for i in range(1, steps + 1):
+        t = min(moving_s, i * TARGET_ROUTE_KEYFRAME_DT_S)
+        if i == steps:
+            t = moving_s
+        if t <= rise_s:
+            distance = 0.5 * accel_mps2 * t * t
+        else:
+            distance = (
+                rise_distance + max_speed_mps * (t - rise_s)
+            )
+        keys.append(Keyframe(wait_s + t, x0 + distance, y0, 0.0))
+    keys.append(Keyframe(wait_s + moving_s + final_wait_s,
+                         end_x, y0, 0.0))
+    return tuple(keys)
+
+
+def _person_stop_route():
+    """Walk at ~1.1 m/s then stop abruptly after 1.5 s at walking speed."""
+    return _straight_route(
+        accel_mps2=TARGET_ACCEL_MPS2,
+        max_speed_mps=1.10,
+        cruise_s=1.50,
+        final_wait_s=4.0,
+        start_x=0.0,
+        start_y=0.75,
+    )
+
+
+def _straight_walk_route():
+    """Keep walking straight long enough for an OAK obstacle encounter."""
+    return _straight_route(
+        accel_mps2=TARGET_ACCEL_MPS2,
+        max_speed_mps=1.00,
+        cruise_s=8.00,
+        final_wait_s=1.5,
+        start_x=0.0,
+        start_y=0.75,
+    )
+
 def route_for_name(name: str = "open_room") -> FollowRoute:
     """Return a named ground-truth follow route."""
     key = str(name or "open_room").strip().lower()
@@ -467,6 +528,10 @@ def route_for_name(name: str = "open_room") -> FollowRoute:
         return FollowRoute(_in_place_turn_route(math.pi / 2.0))
     if key in ("turn_right_standing", "turn_right_in_place"):
         return FollowRoute(_in_place_turn_route(-math.pi / 2.0))
+    if key in ("person_stop", "sudden_stop"):
+        return FollowRoute(_person_stop_route())
+    if key in ("straight_walk", "straight"):
+        return FollowRoute(_straight_walk_route())
     raise ValueError(f"unknown follow route: {name!r}")
 
 

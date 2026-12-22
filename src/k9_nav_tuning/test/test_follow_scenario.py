@@ -20,6 +20,12 @@ from follow_scenario import (  # noqa: E402
     synthetic_ranges,
     world_to_base,
 )
+from uwb_sim_model import (  # noqa: E402
+    RESPONDER_IDS,
+    SurveyUwbSimulator,
+    right_pocket_tag,
+    survey_bias_for_person,
+)
 
 
 class FollowScenarioTest(unittest.TestCase):
@@ -97,6 +103,22 @@ class FollowScenarioTest(unittest.TestCase):
         self.assertAlmostEqual(end.speed_mps, 0.0)
         self.assertAlmostEqual(end_t, 35.35, delta=0.1)
 
+    def test_emergency_stop_routes_start_at_side_heel_and_stop_abruptly(self):
+        stop_route = route_for_name('person_stop')
+        start = stop_route.sample(0.0)
+        self.assertAlmostEqual(start.x_m, 0.0)
+        self.assertAlmostEqual(start.y_m, 0.75)
+        self.assertAlmostEqual(start.yaw_rad, 0.0)
+        moving = stop_route.sample(10.99)
+        self.assertGreater(moving.speed_mps, 1.0)
+        stopped = stop_route.sample(11.01)
+        self.assertAlmostEqual(stopped.x_m, moving.x_m, delta=0.05)
+        self.assertGreater(stopped.x_m, 4.0)
+        straight = route_for_name('straight_walk')
+        self.assertAlmostEqual(straight.sample(0.0).x_m, 0.0)
+        self.assertAlmostEqual(straight.sample(0.0).y_m, 0.75)
+        self.assertGreater(straight.sample(12.0).x_m, 5.0)
+
     def test_invalid_route_rejected(self):
         with self.assertRaises(ValueError):
             FollowRoute([Keyframe(0.0, 0.0, 0.0, 0.0)])
@@ -170,6 +192,92 @@ class FollowScenarioTest(unittest.TestCase):
         ranges = synthetic_ranges(0.0, 0.0, [(0.0, 0.0, 1.0)],
                                   tag_height_m=0.65)
         self.assertAlmostEqual(ranges[0], 0.35)
+
+    def test_survey_uwb_model_tag_offset_and_bias_field(self):
+        self.assertEqual(RESPONDER_IDS[0], "uwb_head")
+        self.assertAlmostEqual(right_pocket_tag(0.0, 0.0, 0.0)[0], 0.0)
+        self.assertAlmostEqual(right_pocket_tag(0.0, 0.0, 0.0)[1], -0.20)
+        # Person facing 90 deg left: their right side is +x in K9 frame.
+        tx, ty = right_pocket_tag(0.0, 0.0, math.pi / 2.0)
+        self.assertAlmostEqual(tx, 0.20)
+        self.assertAlmostEqual(ty, 0.0)
+        self.assertEqual(len(survey_bias_for_person(1.0, 0.0)), 5)
+        bias = survey_bias_for_person(1.0, 0.0)
+        self.assertAlmostEqual(bias[0], -0.088, places=6)
+        self.assertAlmostEqual(bias[4], 0.516, places=6)
+        # Clamped radius fields and bearing interpolation are deterministic.
+        self.assertEqual(
+            survey_bias_for_person(0.2, 0.0),
+            survey_bias_for_person(1.0, 0.0),
+        )
+        self.assertEqual(
+            survey_bias_for_person(3.0, 0.0),
+            survey_bias_for_person(2.0, 0.0),
+        )
+        mid = survey_bias_for_person(
+            math.cos(math.radians(22.5)), math.sin(math.radians(22.5))
+        )
+        self.assertAlmostEqual(mid[0], (-0.088 + 0.031) / 2.0, places=3)
+
+    def test_survey_uwb_model_is_seeded_quantized_and_has_missing(self):
+        anchors = [
+            (0.39, -0.05, 0.59),
+            (0.18, -0.12, 0.36),
+            (0.13, 0.115, 0.44),
+            (-0.455, -0.15, 0.065),
+            (-0.29, 0.085, 0.40),
+        ]
+        a = SurveyUwbSimulator(seed=11)
+        b = SurveyUwbSimulator(seed=11)
+        series_a = []
+        series_b = []
+        for i in range(120):
+            t = 1.0 + i * 0.2
+            ra = a.sample(t, -0.056, 0.55, 0.0, anchors)
+            rb = b.sample(t, -0.056, 0.55, 0.0, anchors)
+            self.assertEqual(ra, rb)
+            series_a.append(ra)
+            series_b.append(rb)
+        finite = [r for row in series_a for r in row if math.isfinite(r)]
+        self.assertGreater(len(finite), 400)
+        self.assertTrue(all(abs(r * 100.0 - round(r * 100.0)) < 1e-6
+                            for r in finite))
+        # RL had ~1% missing in survey_006; with fixed seed some NaNs occur.
+        self.assertTrue(any(not math.isfinite(r)
+                            for row in series_a for r in row))
+
+    def test_survey_uwb_model_reproduces_bias_and_error_scale(self):
+        anchors = [
+            (0.39, -0.05, 0.59),
+            (0.18, -0.12, 0.36),
+            (0.13, 0.115, 0.44),
+            (-0.455, -0.15, 0.065),
+            (-0.29, 0.085, 0.40),
+        ]
+        sim = SurveyUwbSimulator(seed=5, outlier_scale=0.0)
+        person_x, person_y = 0.0, 1.0
+        tag_x, tag_y = right_pocket_tag(person_x, person_y, 0.0)
+        residuals = [[] for _ in range(5)]
+        for i in range(1000):
+            row = sim.sample(
+                1.0 + i * 0.2, person_x, person_y, 0.0, anchors
+            )
+            for k, raw in enumerate(row):
+                if not math.isfinite(raw):
+                    continue
+                ax, ay, az = anchors[k]
+                true_r = math.sqrt(
+                    (ax - tag_x) ** 2 + (ay - tag_y) ** 2
+                    + (az - 0.65) ** 2
+                )
+                residuals[k].append(raw - true_r)
+        biases = survey_bias_for_person(person_x, person_y)
+        for k in range(5):
+            self.assertAlmostEqual(
+                sum(residuals[k]) / len(residuals[k]),
+                biases[k], delta=0.035,
+            )
+            self.assertGreater(len(residuals[k]), 960)
 
     def test_range_noise_is_seeded_and_range_limited(self):
         anchors = [(0.0, 0.0, 0.5), (0.5, 0.0, 0.5)]

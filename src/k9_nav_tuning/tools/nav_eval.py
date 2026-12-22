@@ -521,7 +521,9 @@ def run_evaluation(args):
                 'use_sim_time:=true',
                 'collision_config:='
                 + str(nav_share / 'config' / 'drive_collision_sim.yaml'),
-                'gate_startup_timeout_s:=6.0',
+                'collision_scan_input_topic:=/k9/sim/safety_scan',
+                'collision_scan_output_topic:=/k9/safety_scan',
+                'gate_startup_timeout_s:=10.0',
             ]
             cliff_cmd = [
                 'ros2', 'run', 'k9_nav_tuning', 'sim_safety_inputs.py',

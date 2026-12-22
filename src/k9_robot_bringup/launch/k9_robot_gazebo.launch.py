@@ -28,6 +28,12 @@ def launch_setup(context):
         mappings={'description_share': str(description),
                   'controllers_file': controllers,
                   'sim': 'true',
+                  # Headless software rendering: keep the simulated OAK at the
+                  # real camera's ~5 Hz obstacle-filter rate with lower pixel
+                  # resolution and update rate.
+                  'oak_width': '160',
+                  'oak_height': '120',
+                  'oak_update_rate': '15',
         },
     ).toxml()
     simulation_sdf = generate_sdf(robot_description)

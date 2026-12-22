@@ -2,8 +2,10 @@
 """End-to-end ground-truth follow evaluation in the open-room Gazebo world.
 
 Starts the simulation with its drive command path configured for the full
-safety chain, then starts the follow runtime stack:
-  follow_target_sim -> k9_bt FollowMeManager -> follow_controller
+safety chain, then starts the sensor-derived follow runtime stack:
+  follow_target_sim -> /k9/uwb/ranges -> uwb_position_node
+  -> follow_target_provider + /scan + /odom -> /k9/follow/target_pose
+  -> k9_bt FollowMeManager -> follow_controller
   -> twist_mux -> Collision Monitor -> drive_safety_gate -> diff drive.
 """
 from __future__ import annotations
@@ -21,13 +23,15 @@ import traceback
 from pathlib import Path
 
 import rclpy
-from geometry_msgs.msg import PoseStamped, TwistStamped
+from geometry_msgs.msg import PointStamped, PoseStamped, TwistStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 from rosgraph_msgs.msg import Clock
 from std_msgs.msg import Bool, Float64, String, UInt8MultiArray
 from std_srvs.srv import SetBool
 from lifecycle_msgs.srv import GetState
+from diagnostic_msgs.msg import DiagnosticArray
+from k9_interfaces_pkg.msg import UwbRanges
 from rclpy.qos import qos_profile_sensor_data
 
 HERE = Path(__file__).resolve().parent
@@ -125,6 +129,14 @@ class FollowEvalNode(rclpy.node.Node):
         self.cliff_count = 0
         self.target_count = 0
         self.target = None
+        self.target_source_count = 0
+        self.target_source = ''
+        self.target_velocity = None
+        self.uwb_tag_count = 0
+        self.uwb_tag = None
+        self.uwb_range_count = 0
+        self.uwb_diag_counts = {}
+        self.uwb_blocks = []
         self.person_clearance_min = math.inf
         self.person_clearance_sample = None
         self.heel_count = 0
@@ -156,6 +168,22 @@ class FollowEvalNode(rclpy.node.Node):
             self.create_subscription(String, '/k9/follow/state', self._state, 10),
             self.create_subscription(String, '/k9/follow/risk_mode', self._risk, 10),
             self.create_subscription(Float64, '/k9/follow/speed_limit', self._speed, 10),
+            self.create_subscription(
+                String, '/k9/follow/target_source', self._target_source, 10
+            ),
+            self.create_subscription(
+                TwistStamped, '/k9/follow/target_velocity',
+                self._target_velocity, 10
+            ),
+            self.create_subscription(
+                PointStamped, '/k9/uwb/tag_position', self._uwb_tag, 10
+            ),
+            self.create_subscription(
+                DiagnosticArray, '/k9/uwb/diagnostics', self._uwb_diag, 10
+            ),
+            self.create_subscription(
+                UwbRanges, '/k9/uwb/ranges', self._uwb_ranges, 10
+            ),
         ]
         for topic in self.cmd_counts:
             self._subs.append(self.create_subscription(
@@ -198,6 +226,10 @@ class FollowEvalNode(rclpy.node.Node):
         yaw_error = None
         odom_drift_m = None
         odom_yaw_drift = None
+        provider_target = None
+        provider_target_error = None
+        provider_yaw_error = None
+        uwb_tag_error = None
         if snapshot is not None:
             true_robot, true_person = snapshot
             rx, ry, ryaw = true_robot
@@ -218,6 +250,39 @@ class FollowEvalNode(rclpy.node.Node):
             self.odom_yaw_drift_max_rad = max(
                 self.odom_yaw_drift_max_rad, abs(odom_yaw_drift)
             )
+            if self.target is not None:
+                pp = self.target.pose.position
+                pq = self.target.pose.orientation
+                provider_target = (
+                    float(pp.x), float(pp.y),
+                    yaw_from_quaternion(pq),
+                )
+                # Target pose is in odom; compare against the true person
+                # transformed into the same (possibly drifted) odom frame.
+                delta_yaw = wrap(ryaw - yaw)
+                c, sn = math.cos(-delta_yaw), math.sin(-delta_yaw)
+                pdx, pdy = px - rx, py - ry
+                true_person_odom = (
+                    p.x + c * pdx - sn * pdy,
+                    p.y + sn * pdx + c * pdy,
+                    wrap(pyaw - delta_yaw),
+                )
+                provider_target_error = math.hypot(
+                    provider_target[0] - true_person_odom[0],
+                    provider_target[1] - true_person_odom[1],
+                )
+                provider_yaw_error = wrap(
+                    provider_target[2] - true_person_odom[2]
+                )
+            if self.uwb_tag is not None:
+                up = self.uwb_tag.point
+                tag_wx = px + 0.20 * math.sin(pyaw)
+                tag_wy = py - 0.20 * math.cos(pyaw)
+                # Convert measured base_link tag and true tag into base.
+                bx, by = world_to_base(
+                    tag_wx, tag_wy, rx, ry, ryaw
+                )
+                uwb_tag_error = math.hypot(up.x - bx, up.y - by)
             if person_clearance < self.person_clearance_min:
                 self.person_clearance_min = person_clearance
                 self.person_clearance_sample = {
@@ -250,6 +315,12 @@ class FollowEvalNode(rclpy.node.Node):
             'person_clearance_m': person_clearance,
             'heel_error_m': heel_error,
             'yaw_error_rad': yaw_error,
+            'provider_target': provider_target,
+            'provider_target_error_m': provider_target_error,
+            'provider_yaw_error_rad': provider_yaw_error,
+            'provider_target_source': self.target_source,
+            'provider_target_velocity': self.target_velocity,
+            'uwb_tag_error_m': uwb_tag_error,
         })
 
     def _scan(self, msg):
@@ -261,6 +332,47 @@ class FollowEvalNode(rclpy.node.Node):
     def _target(self, msg):
         self.target_count += 1
         self.target = msg
+
+    def _target_source(self, msg):
+        self.target_source_count += 1
+        self.target_source = msg.data.strip().lower()
+
+    def _target_velocity(self, msg):
+        self.target_velocity = [
+            float(msg.twist.linear.x), float(msg.twist.linear.y)
+        ]
+
+    def _uwb_tag(self, msg):
+        self.uwb_tag_count += 1
+        self.uwb_tag = msg
+
+    def _uwb_diag(self, msg):
+        for status in msg.status:
+            reason = str(status.message).strip() or 'empty'
+            self.uwb_diag_counts[reason] = (
+                self.uwb_diag_counts.get(reason, 0) + 1
+            )
+
+    def _uwb_ranges(self, msg):
+        self.uwb_range_count += 1
+        record = {
+            't': float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9,
+            'ranges': [float(v) if math.isfinite(float(v)) else None
+                       for v in msg.ranges_m],
+        }
+        if self.gazebo_poses is not None:
+            snap = self.gazebo_poses.snapshot()
+            if snap is not None:
+                tr, tp = snap
+                rx, ry, ryaw = tr
+                px, py, pyaw = tp
+                tag_wx = px + 0.20 * math.sin(pyaw)
+                tag_wy = py - 0.20 * math.cos(pyaw)
+                bx, by = world_to_base(tag_wx, tag_wy, rx, ry, ryaw)
+                record['true_tag_base'] = [bx, by]
+                record['true_robot'] = list(tr)
+                record['true_person'] = list(tp)
+        self.uwb_blocks.append(record)
 
     def _heel(self, msg):
         self.heel_count += 1
@@ -610,6 +722,20 @@ def run(args):
             if s.get('heel_error_m') is not None
             and s['state'] in ('FOLLOW', 'HEEL_HOLD')
         ]
+        provider_errors = [
+            s['provider_target_error_m'] for s in route_samples
+            if s.get('provider_target_error_m') is not None
+        ]
+        provider_error_rms = (
+            math.sqrt(sum(v * v for v in provider_errors)
+                      / len(provider_errors))
+            if provider_errors else None
+        )
+        provider_error_max = max(provider_errors, default=None)
+        provider_sources = sorted({
+            s.get('provider_target_source', '')
+            for s in route_samples if s.get('provider_target_source')
+        })
         heel_error_mean = (
             sum(heel_errors) / len(heel_errors) if heel_errors else None
         )
@@ -789,6 +915,12 @@ def run(args):
             'heel_error_mean_m': heel_error_mean,
             'heel_error_rms_m': heel_error_rms,
             'heel_error_max_m': max(heel_errors, default=None),
+            'provider_target_error_rms_m': provider_error_rms,
+            'provider_target_error_max_m': provider_error_max,
+            'provider_target_sources': provider_sources,
+            'uwb_tag_count': node.uwb_tag_count,
+            'uwb_range_count': node.uwb_range_count,
+            'uwb_diag_counts': dict(sorted(node.uwb_diag_counts.items())),
             'cmd_counts': node.cmd_counts,
             'cmd_nonzero': node.cmd_nonzero,
             'cmd_nonzero_angular': node.cmd_nonzero_angular,
@@ -814,6 +946,10 @@ def run(args):
         if node.samples:
             (outdir / 'samples.json').write_text(
                 json.dumps(node.samples, separators=(',', ':'))
+            )
+        if node.uwb_blocks:
+            (outdir / 'uwb_blocks.json').write_text(
+                json.dumps(node.uwb_blocks, separators=(',', ':'))
             )
         print(json.dumps({k: result[k] for k in (
             'outcome', 'success', 'detail', 'max_speed_mps',
