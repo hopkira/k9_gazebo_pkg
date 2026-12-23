@@ -58,3 +58,5 @@ CATKIN_IGNORE
 src/k9_robot/src/description/k9.urdf
 src/k9_robot/src/description/k9_raw.sdf
 src/k9_robot/src/description/k9_robot.sdf
+
+.DS_Store
